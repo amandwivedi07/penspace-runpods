@@ -12,8 +12,11 @@ where to place longer pauses.
 from __future__ import annotations
 
 import re
+from typing import Optional
 
 from num2words import num2words
+
+from . import normalize_hi
 
 # Numbers in this range are spoken as years ("nineteen eighty-four") rather than
 # cardinals ("one thousand nine hundred eighty-four"). num2words' year mode
@@ -61,7 +64,7 @@ SCALE_WORDS = r"(?:hundred|thousand|million|billion|trillion)"
 # them. Keep newlines out of every line-anchored pattern.
 _HEADING_OR_BULLET = re.compile(r"^[ \t]{0,3}(?:#{1,6}[ \t]|[-*+][ \t])")
 _ORDERED_ITEM = re.compile(r"^[ \t]{0,3}\d+[.)][ \t]")
-_SENTENCE_END = re.compile(r"[.!?:][\"')\]]*$")
+_SENTENCE_END = re.compile(r"[.!?:।॥][\"')\]]*$")
 
 _MD_CODE_FENCE = re.compile(r"```.*?```", re.S)
 _MD_INLINE_CODE = re.compile(r"`([^`]*)`")
@@ -238,7 +241,7 @@ def normalize_numbers(text: str) -> str:
     return text
 
 
-def normalize_punctuation(text: str) -> str:
+def normalize_punctuation(text: str, and_word: str = "and") -> str:
     text = text.replace("’", "'").replace("‘", "'")
     text = text.replace("“", '"').replace("”", '"')
     # Em/en dashes become commas so the model produces a pause rather than
@@ -247,12 +250,13 @@ def normalize_punctuation(text: str) -> str:
     text = re.sub(r"\s+-\s+", ", ", text)
     text = text.replace("…", ",")
     text = re.sub(r"\.{3,}", ",", text)
-    text = text.replace("&", " and ")
-    # Removing citations leaves gaps like "decisions ." -- close them up.
-    text = re.sub(r"[ \t]+([,.!?;:])", r"\1", text)
+    text = text.replace("&", f" {and_word} ")
+    # Removing citations leaves gaps like "decisions ." -- close them up. The
+    # danda only ever occurs in Hindi text, so English output is unchanged.
+    text = re.sub(r"[ \t]+([,.!?;:।॥])", r"\1", text)
     # Collapse the comma pileups the substitutions above can create.
     text = re.sub(r"(,\s*){2,}", ", ", text)
-    text = re.sub(r",\s*([.!?])", r"\1", text)
+    text = re.sub(r",\s*([.!?।॥])", r"\1", text)
     return text
 
 
@@ -265,15 +269,32 @@ def collapse_whitespace(text: str) -> str:
     return text.strip()
 
 
-def normalize(text: str) -> str:
-    """Full normalization pass. Run this before chunking."""
+def is_hindi(language: Optional[str]) -> bool:
+    """The job's language as the backend names it ("Hindi"), or its code."""
+    return (language or "").strip().lower() in ("hindi", "hi")
+
+
+def normalize(text: str, language: Optional[str] = None) -> str:
+    """Full normalization pass. Run this before chunking.
+
+    Hindi gets Hindi numbers and abbreviations (normalize_hi). Every other
+    language takes the English path it always has — including German, French,
+    Spanish and Japanese, whose numbers are therefore still spelled in English
+    words; changing that would also change their render ids.
+    """
+    hindi = is_hindi(language)
     text = _MD_CODE_FENCE.sub(" ", text)
     text = _MD_BLOCKQUOTE.sub("", text)
     text = unwrap_soft_breaks(text)
     text = strip_markdown(text)
     text = _CITATION.sub("", text)
     text = _FOOTNOTE.sub("", text)
-    text = expand_abbreviations(text)
-    text = normalize_numbers(text)
-    text = normalize_punctuation(text)
+    if hindi:
+        text = normalize_hi.expand_abbreviations(text)
+        text = normalize_hi.normalize_numbers(text)
+        text = normalize_punctuation(text, and_word="और")
+    else:
+        text = expand_abbreviations(text)
+        text = normalize_numbers(text)
+        text = normalize_punctuation(text)
     return collapse_whitespace(text)

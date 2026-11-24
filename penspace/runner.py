@@ -92,6 +92,18 @@ def _reference_fingerprint(cfg: Config) -> str:
     return f"{digest}:{cfg.ref_text or ''}:{cfg.x_vector_only}"
 
 
+def _voxcpm_fingerprint(cfg: Config) -> str:
+    """The VoxCPM2 reference's bytes and transcript, as for Qwen's; "" with none."""
+    if cfg.voxcpm_clone_mode == "none":
+        return ""
+    audio, text = cfg.voxcpm_reference
+    if not audio:
+        return ""
+    path = Path(audio)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()[:16] if path.exists() else audio
+    return f"{digest}:{text or ''}"
+
+
 def prepare_clone(cfg: Config) -> Config:
     """Validate the reference recording and fill in its transcript.
 
@@ -145,7 +157,8 @@ def prepare_clone(cfg: Config) -> Config:
 def load_manifest(path: Path) -> List[SummaryJob]:
     """Read a JSONL manifest of summaries.
 
-    Each line: {"id", "title"?, "author"?, and one of "text" | "text_file"}.
+    Each line: {"id", "title"?, "author"?, "language"?, and one of "text" | "text_file"}.
+    "language" is the model's name for it ("Hindi"); absent = the configured one.
     """
     jobs: List[SummaryJob] = []
     for lineno, line in enumerate(path.read_text().splitlines(), 1):
@@ -169,6 +182,7 @@ def load_manifest(path: Path) -> List[SummaryJob]:
                 text=text,
                 title=row.get("title"),
                 author=row.get("author"),
+                language=row.get("language"),
             )
         )
     return jobs
@@ -185,7 +199,20 @@ class Runner:
         self.work_dir = Path(work_dir)
         self.storage = storage
         self.synth = Synthesizer(cfg)
+        # VoxCPM2, for languages Qwen cannot speak. Built on first use so a
+        # pod that never sees such a job never imports or loads it.
+        self._voxcpm = None
         self.qa = QAGate(cfg) if cfg.qa_enabled else None
+
+    def _engine(self, language: str):
+        """The synthesizer that narrates [language]."""
+        if self.cfg.engine_for(language) != "voxcpm":
+            return self.synth
+        if self._voxcpm is None:
+            from .voxcpm_synth import VoxCPMSynthesizer
+
+            self._voxcpm = VoxCPMSynthesizer(self.cfg)
+        return self._voxcpm
 
     def _render_settings(self, language: str) -> Dict:
         """Everything that shapes how a chapter sounds, recorded with it.
@@ -194,10 +221,17 @@ class Runner:
         the id yet, which is exactly why they have to be written down here.
         """
         c = self.cfg
-        fingerprint = _reference_fingerprint(c)
-        return {
-            "model": c.active_model_path,
-            "voice_ref": os.path.basename(c.ref_audio) if c.ref_audio else None,
+        voxcpm = c.engine_for(language) == "voxcpm"
+        fingerprint = _voxcpm_fingerprint(c) if voxcpm else _reference_fingerprint(c)
+        ref_audio = c.voxcpm_reference[0] if voxcpm else c.ref_audio
+        if voxcpm and c.voxcpm_clone_mode == "none":
+            ref_audio = None
+        settings = {
+            # The model that narrated THIS chapter: Hindi and English chapters
+            # of one book come from different models.
+            "model": c.model_path_for(language),
+            "engine": "voxcpm" if voxcpm else "qwen",
+            "voice_ref": os.path.basename(ref_audio) if ref_audio else None,
             "voice_ref_sha": fingerprint.split(":", 1)[0] if fingerprint else None,
             "language": language,
             "sentence_gap_ms": c.sentence_gap_ms,
@@ -209,14 +243,25 @@ class Runner:
             "speech_rate": c.speech_rate,
             "target_lufs": c.target_lufs,
             "bitrate": c.bitrate,
-            "batch_size": c.batch_size,
-            "decoder_device": c.decoder_device,
+            # VoxCPM2 generates one sentence per call and decodes inside it.
+            "batch_size": 1 if voxcpm else c.batch_size,
+            "decoder_device": "model" if voxcpm else c.decoder_device,
             # Baked into the image at build time (Dockerfile ARG GIT_SHA).
             "renderer_version": os.environ.get("PENSPACE_RENDERER_VERSION") or "unknown",
         }
+        if voxcpm:
+            settings.update({
+                "voxcpm_clone_mode": c.voxcpm_clone_mode,
+                "voxcpm_steps": c.voxcpm_steps,
+                "voxcpm_cfg": c.voxcpm_cfg,
+                "sample_rate": c.voxcpm_sample_rate or "native",
+            })
+        return settings
 
     def _render_id(self, normalized_text: str, language: str) -> str:
         """Identity of this render: change the text or the voice, get a new id."""
+        if self.cfg.engine_for(language) == "voxcpm":
+            return self._voxcpm_render_id(normalized_text, language)
         fingerprint = "\x00".join(
             [
                 normalized_text,
@@ -240,6 +285,27 @@ class Runner:
             # pace keeps the id (and S3 key) it already has.
             + ([f"rate={self.cfg.speech_rate}"] if self.cfg.speech_rate != 1.0 else [])
         )
+        return hashlib.sha256(fingerprint.encode()).hexdigest()[:12]
+
+    def _voxcpm_render_id(self, normalized_text: str, language: str) -> str:
+        """Its own id shape: everything that changes a VoxCPM2 recording, and a
+        leading tag so it can never collide with a Qwen render's id."""
+        c = self.cfg
+        fingerprint = "\x00".join([
+            "voxcpm",
+            normalized_text,
+            c.voxcpm_model_path,
+            c.voxcpm_clone_mode,
+            _voxcpm_fingerprint(c),
+            language,
+            str(c.voxcpm_steps),
+            str(c.voxcpm_cfg),
+            str(c.voxcpm_sample_rate),
+            str(c.max_chunk_chars),
+            str(c.target_lufs),
+            c.bitrate,
+            f"rate={c.speech_rate}",
+        ])
         return hashlib.sha256(fingerprint.encode()).hexdigest()[:12]
 
     # --- chunk-level cache -------------------------------------------------
@@ -275,6 +341,7 @@ class Runner:
     ) -> tuple[Dict[int, ChunkAudio], List[int], float]:
         audios = self._load_cached(out_dir, chunks)
         by_index = {c.index: c for c in chunks}
+        engine = self._engine(language)
 
         # Shortest first, so each batch holds sentences of similar length. The
         # model decodes a whole batch until its LONGEST sentence is done, so a
@@ -293,7 +360,7 @@ class Runner:
             done = 0
             # Save as each batch lands. Anything already on disk survives a
             # crash, a kill, or a machine that runs out of memory.
-            for item in self.synth.iter_synthesize(
+            for item in engine.iter_synthesize(
                 [c.text for c in todo], [c.index for c in todo], language=language
             ):
                 audios[item.index] = item
@@ -311,7 +378,12 @@ class Runner:
                         remaining / 60,
                     )
 
-        if self.qa is None:
+        # The QA gate transcribes with an English Whisper model
+        # (whisper_model "small.en", language="en"). On Hindi it would fail
+        # every sentence and re-render each one max_retries times for nothing.
+        if self.qa is None or engine is not self.synth:
+            if self.qa is not None:
+                log.info("QA skipped for %s: the Whisper gate is English-only", language)
             return audios, [], 0.0
 
         pending = [c.index for c in chunks]
@@ -338,10 +410,11 @@ class Runner:
                 self.cfg.max_retries,
                 len(failed),
             )
-            for item in self.synth.iter_synthesize(
+            for item in engine.iter_synthesize(
                 [by_index[i].text for i in failed],
                 failed,
                 seed=RETRY_SEED_BASE * (attempt + 1),
+                language=language,
             ):
                 audios[item.index] = item
                 self._save_chunk(out_dir, item)
@@ -353,12 +426,13 @@ class Runner:
 
     def render(self, job: SummaryJob) -> RenderResult:
         started = time.perf_counter()
-        text = normalize(job.text)
-        chunks = chunk_text(text, self.cfg.max_chunk_chars, self.cfg.heading_max_chars, self.cfg.one_sentence_per_chunk)
+        language = job.language or self.cfg.language
+        text = normalize(job.text, language)
+        chunks = chunk_text(text, self.cfg.max_chunk_chars, self.cfg.heading_max_chars,
+                            self.cfg.one_sentence_per_chunk, language=language)
         if not chunks:
             raise ValueError(f"{job.id}: no text to synthesize after normalization")
 
-        language = job.language or self.cfg.language
         render_id = self._render_id(text, language)
         out_dir = self.work_dir / job.id / render_id
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -394,11 +468,12 @@ class Runner:
         # two compete for different hardware depending on decoder_device.
         # "generate" also holds Whisper QA and its retries when QA is on.
         stages = {"prepare": time.perf_counter() - started}
-        decode_before = self.synth.decode_seconds
+        engine = self._engine(language)
+        decode_before = engine.decode_seconds
         mark = time.perf_counter()
         audios, failed, worst_wer = self._synthesize_chunks(out_dir, chunks, language)
         synth_s = time.perf_counter() - mark
-        stages["decode"] = self.synth.decode_seconds - decode_before
+        stages["decode"] = engine.decode_seconds - decode_before
         stages["generate"] = synth_s - stages["decode"]
 
         mark = time.perf_counter()
@@ -427,9 +502,9 @@ class Runner:
                 "author": job.author,
                 "render_id": render_id,
                 "voice": {
-                    "model": self.cfg.model_path,
+                    "model": settings["model"],
                     "speaker": self.cfg.speaker,
-                    "language": self.cfg.language,
+                    "language": language,
                     "instruct": self.cfg.instruct,
                 },
                 "sample_rate": sample_rate,
@@ -566,8 +641,10 @@ def estimate(jobs: List[SummaryJob], cfg: Config) -> dict:
     per_job = []
 
     for job in jobs:
-        text = normalize(job.text)
-        chunks = chunk_text(text, cfg.max_chunk_chars, cfg.heading_max_chars, cfg.one_sentence_per_chunk)
+        language = job.language or cfg.language
+        text = normalize(job.text, language)
+        chunks = chunk_text(text, cfg.max_chunk_chars, cfg.heading_max_chars,
+                            cfg.one_sentence_per_chunk, language=language)
         chars = sum(len(c.text) for c in chunks)
         total_chunks += len(chunks)
         total_chars += chars

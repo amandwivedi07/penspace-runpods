@@ -1,0 +1,161 @@
+"""Hindi text normalization: numbers and abbreviations spoken in Hindi.
+
+num2words has no Hindi, and normalize.py's English rules ("Dr." -> "Doctor",
+1984 -> "nineteen eighty-four", "&" -> "and") would put English words into a
+Hindi narration. This module is what normalize() runs for Hindi instead.
+
+What the Hindi text actually contains (measured on 10,270 Hindi passages from
+the catalogue, 23 Nov 2026): Western digits almost always (2,879 vs 6
+Devanagari), centuries as "20 वीं", birth-death years "(1864-1912)", "99%",
+"$20K", versions "3.0", Indian digit grouping "10,00,000". And "." is almost
+never a sentence end — sentences end in "।" — it marks abbreviations and
+initials (डॉ. 253 times, एम., जे., इंक.).
+
+Numbers use the Indian system (हज़ार, लाख, करोड़, अरब). Years 1100-1999 are
+read the way Hindi speakers read them ("उन्नीस सौ चौरासी"); 2000 onwards as
+plain numbers ("दो हज़ार चौबीस").
+"""
+
+from __future__ import annotations
+
+import re
+
+# 0-99 are irregular in Hindi; there is no rule that builds them.
+_UNITS = (
+    "शून्य एक दो तीन चार पाँच छह सात आठ नौ "
+    "दस ग्यारह बारह तेरह चौदह पंद्रह सोलह सत्रह अठारह उन्नीस "
+    "बीस इक्कीस बाईस तेईस चौबीस पच्चीस छब्बीस सत्ताईस अट्ठाईस उनतीस "
+    "तीस इकतीस बत्तीस तैंतीस चौंतीस पैंतीस छत्तीस सैंतीस अड़तीस उनतालीस "
+    "चालीस इकतालीस बयालीस तैंतालीस चवालीस पैंतालीस छियालीस सैंतालीस अड़तालीस उनचास "
+    "पचास इक्यावन बावन तिरपन चौवन पचपन छप्पन सत्तावन अट्ठावन उनसठ "
+    "साठ इकसठ बासठ तिरसठ चौंसठ पैंसठ छियासठ सड़सठ अड़सठ उनहत्तर "
+    "सत्तर इकहत्तर बहत्तर तिहत्तर चौहत्तर पचहत्तर छिहत्तर सतहत्तर अठहत्तर उन्यासी "
+    "अस्सी इक्यासी बयासी तिरासी चौरासी पचासी छियासी सत्तासी अट्ठासी नवासी "
+    "नब्बे इक्यानबे बानबे तिरानबे चौरानबे पंचानबे छियानबे सत्तानबे अट्ठानबे निन्यानबे"
+).split()
+assert len(_UNITS) == 100
+
+# Largest first. Above an arab (10^9) the count of arabs is itself spelled.
+_SCALES = ((10**9, "अरब"), (10**7, "करोड़"), (10**5, "लाख"), (1000, "हज़ार"), (100, "सौ"))
+
+YEAR_MIN, YEAR_MAX = 1100, 2099
+
+# Expanded so a reader hears the word; the dot then no longer matters either.
+ABBREVIATIONS = [
+    (r"डॉ\.", "डॉक्टर"),
+    (r"प्रो\.", "प्रोफ़ेसर"),
+    (r"इंक\.", "इंक"),
+]
+
+# Sentence enders inside Hindi text: the danda and double danda.
+DANDA = "।"
+
+
+def cardinal(n: int) -> str:
+    """Spell a non-negative integer in Hindi (Indian grouping)."""
+    if n < 0:
+        return "ऋण " + cardinal(-n)
+    if n < 100:
+        return _UNITS[n]
+    words = []
+    for value, name in _SCALES:
+        if n >= value:
+            count, n = divmod(n, value)
+            words.append(f"{cardinal(count)} {name}")
+    if n:
+        words.append(_UNITS[n])
+    return " ".join(words)
+
+
+def year(n: int) -> str:
+    """1984 -> "उन्नीस सौ चौरासी", 1900 -> "उन्नीस सौ", 2024 -> "दो हज़ार चौबीस"."""
+    if 1100 <= n <= 1999:
+        hundreds, rest = divmod(n, 100)
+        return f"{_UNITS[hundreds]} सौ" + (f" {_UNITS[rest]}" if rest else "")
+    return cardinal(n)
+
+
+def number(text: str) -> str:
+    """Spell a numeric string: separators dropped, decimals read digit by digit."""
+    text = text.replace(",", "")
+    whole, _, fraction = text.partition(".")
+    spoken = cardinal(int(whole or "0"))
+    if fraction:
+        spoken += " दशमलव " + " ".join(_UNITS[int(d)] for d in fraction)
+    return spoken
+
+
+# A number not glued to Latin letters ("B2B", "MP3" stay as they are) and not
+# part of a larger number. \d matches Devanagari digits too, and int() reads them.
+_NUM = r"\d[\d,]*(?:\.\d+)?"
+_FREE = rf"(?<![A-Za-z\d.,])({_NUM})(?![A-Za-z\d])"
+_SCALE_SUFFIX = {"k": "हज़ार", "m": "मिलियन", "b": "बिलियन"}
+
+
+def _sub_currency(text: str) -> str:
+    def repl(m):
+        amount, suffix = m.group(2), (m.group(3) or "").lower()
+        unit = "डॉलर" if m.group(1) == "$" else "रुपये"
+        scale = f" {_SCALE_SUFFIX[suffix]}" if suffix else ""
+        return f"{number(amount)}{scale} {unit}"
+
+    # "$20K", "$ 1000", "₹500", "Rs. 500"
+    return re.sub(rf"(\$|₹|Rs\.?)\s*({_NUM})([KkMmBb](?![A-Za-z]))?", repl, text)
+
+
+def _sub_percent(text: str) -> str:
+    return re.sub(rf"({_NUM})\s*%", lambda m: f"{number(m.group(1))} प्रतिशत", text)
+
+
+def _sub_multipliers(text: str) -> str:
+    text = re.sub(rf"(?<![A-Za-z\d])({_NUM})\s*[xX×](?![A-Za-z])", lambda m: f"{number(m.group(1))} गुना", text)
+    return re.sub(r"(?<![A-Za-z\d])(\d[\d,]*)\+", lambda m: f"{number(m.group(1))} से अधिक", text)
+
+
+def _sub_year_ranges(text: str) -> str:
+    def repl(m):
+        a, b = int(m.group(1)), int(m.group(2))
+        if YEAR_MIN <= a <= YEAR_MAX and YEAR_MIN <= b <= YEAR_MAX:
+            return f"{year(a)} से {year(b)} तक"
+        return m.group(0)
+
+    return re.sub(r"(?<![\d.,])(\d{4})\s*[-–]\s*(\d{4})(?![\d])", repl, text)
+
+
+def _sub_ordinals(text: str) -> str:
+    # "20 वीं सदी", "21वीं" -> "बीसवीं", "इक्कीसवीं": the suffix joins the word.
+    return re.sub(
+        r"(?<![A-Za-z\d.,])(\d+)\s?(वीं|वें|वाँ|वां|वी|वे)(?=[\s,।॥?!)\"'”’]|$)",
+        lambda m: cardinal(int(m.group(1))) + m.group(2),
+        text,
+    )
+
+
+def _sub_years(text: str) -> str:
+    def repl(m):
+        n = int(m.group(1))
+        return year(n) if YEAR_MIN <= n <= YEAR_MAX else m.group(0)
+
+    return re.sub(r"(?<![A-Za-z\d.,])(\d{4})(?![A-Za-z\d,]|\.\d)", repl, text)
+
+
+def _sub_cardinals(text: str) -> str:
+    return re.sub(_FREE, lambda m: number(m.group(1)), text)
+
+
+def normalize_numbers(text: str) -> str:
+    """Order matters: more specific patterns consume their digits first."""
+    text = _sub_currency(text)
+    text = _sub_percent(text)
+    text = _sub_multipliers(text)
+    text = _sub_year_ranges(text)
+    text = _sub_ordinals(text)
+    text = _sub_years(text)
+    text = _sub_cardinals(text)
+    return text
+
+
+def expand_abbreviations(text: str) -> str:
+    for pattern, replacement in ABBREVIATIONS:
+        text = re.sub(pattern, replacement, text)
+    return text

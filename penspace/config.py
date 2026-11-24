@@ -136,6 +136,39 @@ class Config:
     # caching is safe and keeps CDN egress near zero on repeat plays.
     cache_control: str = "public, max-age=31536000, immutable"
 
+    # --- second engine: VoxCPM2, for languages Qwen3-TTS cannot speak ---
+    # Qwen3-TTS speaks ten languages and Hindi is not one of them. A job whose
+    # language is listed here is narrated by VoxCPM2 (openbmb, Apache-2.0,
+    # 30 languages incl. Hindi) instead; every other language stays on Qwen,
+    # byte for byte. The name is the job's language as the backend sends it
+    # (config/audioLanguages.js there). Loaded lazily: a pod that never claims
+    # a Hindi job never loads VoxCPM2.
+    voxcpm_languages: tuple = ("Hindi",)
+    voxcpm_model_path: str = "openbmb/VoxCPM2"
+    # How the narrator's reference conditions VoxCPM2:
+    #   "reference"    — timbre only (ref_audio). The default: our reference
+    #                    transcript is English, and continuation mode asks the
+    #                    model to carry on from that English utterance.
+    #   "continuation" — ref_audio + ref_text, as Qwen's ICL cloning does.
+    #   "both"         — both of the above.
+    #   "none"         — the model's own voice; no reference at all.
+    voxcpm_clone_mode: str = "reference"
+    # A separate reference for the VoxCPM2 languages, e.g. a native Hindi
+    # narrator. Unset = the same ref_audio / ref_text Qwen clones.
+    voxcpm_ref_audio: Optional[str] = None
+    voxcpm_ref_text: Optional[str] = None
+    # Upstream defaults: 10 diffusion steps, guidance 2.0.
+    voxcpm_steps: int = 10
+    voxcpm_cfg: float = 2.0
+    # torch.compile on load: faster per sentence once warm, slow to start and
+    # the less-trodden path. Off until a pod benchmark says otherwise.
+    voxcpm_optimize: bool = False
+    # VoxCPM2 speaks at 48 kHz; everything after synthesis (chunk cache,
+    # trimming, speech-rate stretch, loudness, a 64k AAC encode) was built and
+    # tuned at Qwen's 24 kHz, and 64 kbit/s spends its bits better at 24 kHz.
+    # So its output is resampled to this. 0 keeps the model's native rate.
+    voxcpm_sample_rate: int = SAMPLE_RATE
+
     @property
     def is_clone(self) -> bool:
         return self.voice_mode == "clone"
@@ -144,6 +177,21 @@ class Config:
     def active_model_path(self) -> str:
         """Cloning needs the Base checkpoint; built-in speakers need CustomVoice."""
         return self.clone_model_path if self.is_clone else self.model_path
+
+    def engine_for(self, language: Optional[str]) -> str:
+        """"voxcpm" for a language Qwen cannot speak, otherwise "qwen"."""
+        wanted = (language or self.language or "").strip().lower()
+        return "voxcpm" if wanted in {l.strip().lower() for l in self.voxcpm_languages} else "qwen"
+
+    def model_path_for(self, language: Optional[str]) -> str:
+        return self.voxcpm_model_path if self.engine_for(language) == "voxcpm" else self.active_model_path
+
+    @property
+    def voxcpm_reference(self) -> tuple:
+        """(audio, text) VoxCPM2 clones from; its own pair if set, else Qwen's."""
+        if self.voxcpm_ref_audio:
+            return self.voxcpm_ref_audio, self.voxcpm_ref_text
+        return self.ref_audio, self.ref_text
 
     @property
     def max_chunk_seconds(self) -> float:
@@ -193,6 +241,22 @@ class Config:
         c.max_retries = _env_int("PENSPACE_MAX_RETRIES", c.max_retries)
         c.target_lufs = _env_float("PENSPACE_TARGET_LUFS", c.target_lufs)
         c.bitrate = _env_str("PENSPACE_BITRATE", c.bitrate)
+        langs = os.environ.get("PENSPACE_VOXCPM_LANGUAGES")
+        if langs is not None:
+            c.voxcpm_languages = tuple(l.strip() for l in langs.split(",") if l.strip())
+        c.voxcpm_model_path = _env_str("PENSPACE_VOXCPM_MODEL", c.voxcpm_model_path)
+        c.voxcpm_clone_mode = _env_str("PENSPACE_VOXCPM_CLONE", c.voxcpm_clone_mode)
+        if c.voxcpm_clone_mode not in ("reference", "continuation", "both", "none"):
+            raise ValueError(
+                "PENSPACE_VOXCPM_CLONE must be reference, continuation, both or none, "
+                f"got {c.voxcpm_clone_mode!r}"
+            )
+        c.voxcpm_ref_audio = _env_str("PENSPACE_VOXCPM_REF_AUDIO", c.voxcpm_ref_audio)
+        c.voxcpm_ref_text = _env_str("PENSPACE_VOXCPM_REF_TEXT", c.voxcpm_ref_text)
+        c.voxcpm_steps = _env_int("PENSPACE_VOXCPM_STEPS", c.voxcpm_steps)
+        c.voxcpm_cfg = _env_float("PENSPACE_VOXCPM_CFG", c.voxcpm_cfg)
+        c.voxcpm_optimize = _env_bool("PENSPACE_VOXCPM_OPTIMIZE", c.voxcpm_optimize)
+        c.voxcpm_sample_rate = _env_int("PENSPACE_VOXCPM_SAMPLE_RATE", c.voxcpm_sample_rate)
         c.s3_bucket = _env_str("PENSPACE_S3_BUCKET", c.s3_bucket)
         c.s3_prefix = _env_str("PENSPACE_S3_PREFIX", c.s3_prefix)
         c.s3_region = _env_str("AWS_REGION", c.s3_region)

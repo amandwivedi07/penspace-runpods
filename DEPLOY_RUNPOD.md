@@ -206,6 +206,46 @@ un-caps from the Apple-Silicon limit of 4 back to 8.
 
 ---
 
+## 5b. Hindi (VoxCPM2)
+
+Qwen3-TTS speaks ten languages and Hindi is not one of them. A job whose
+language is "Hindi" is narrated by **VoxCPM2** (`openbmb/VoxCPM2`, Apache-2.0)
+instead; every other language stays on Qwen, unchanged. The same image and the
+same worker do both — VoxCPM2 is loaded only when a pod claims its first Hindi
+job (several GB into `HF_HOME` on the volume the first time).
+
+| Env | Default | What it does |
+|---|---|---|
+| `PENSPACE_VOXCPM_LANGUAGES` | `Hindi` | Job languages VoxCPM2 narrates. Empty = none. |
+| `PENSPACE_VOXCPM_CLONE` | `reference` | `reference` (timbre from `PENSPACE_REF_AUDIO`), `continuation` (+ its transcript), `both`, or `none` (the model's own voice). |
+| `PENSPACE_VOXCPM_REF_AUDIO` / `_REF_TEXT` | unset | A separate reference for Hindi (e.g. a native Hindi narrator). Unset = Julian. |
+| `PENSPACE_VOXCPM_STEPS` / `_CFG` | `10` / `2.0` | Upstream defaults. More steps = slower, sometimes cleaner. |
+| `PENSPACE_VOXCPM_OPTIMIZE` | off | `torch.compile` on load. |
+| `PENSPACE_VOXCPM_SAMPLE_RATE` | `24000` | VoxCPM2 speaks at 48 kHz; resampled so everything after synthesis matches Qwen's. `0` keeps 48 kHz. |
+
+Every Hindi chapter records `engine: voxcpm`, the model and these settings in
+`renderSettings`, and gets its own render id, so changing any of them re-renders
+rather than serving an old file.
+
+What is different for Hindi:
+
+- **Sentences end at "।"**, not ".". In the catalogue's Hindi a "." is an
+  abbreviation or initial (डॉ., जे. के.), so splitting there paused mid-name.
+- **Numbers are spoken in Hindi** (`normalize_hi.py`, Indian grouping: हज़ार,
+  लाख, करोड़): "20 वीं" → बीसवीं, 1984 → उन्नीस सौ चौरासी, 99% → निन्यानबे
+  प्रतिशत, $20K → बीस हज़ार डॉलर. The English rules (Dr. → Doctor) never run.
+- **No Whisper QA.** The gate uses English Whisper (`small.en`); on Hindi it
+  would fail every sentence and re-render each one twice. Listen instead.
+- One sentence per model call (no batching), so expect it to be slower per
+  chapter than Qwen; `PENSPACE_BATCH_SIZE` does not apply.
+
+A Hindi chapter without the backend, straight to a local file:
+
+```bash
+echo '{"id": "hi-test", "text_file": "hi_ch.txt", "language": "Hindi"}' > hi.jsonl
+python -m penspace.cli render --manifest hi.jsonl --work-dir /work/hi-test --no-qa
+```
+
 ## 6. Cost
 
 Compute for ~500 titles (~167 hours of audio), assuming **10× realtime** —

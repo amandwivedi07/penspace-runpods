@@ -11,12 +11,21 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import List
+from typing import List, Optional
+
+from .normalize import is_hindi
 
 # A sentence-final period preceded by a lone capital is an initial ("J. K.
 # Rowling"), not a sentence end.
 _INITIAL = re.compile(r"(?:^|\s)[A-Z]\.$")
 _BOUNDARY = re.compile(r"([.!?][\"')\]]*)(\s+)")
+# Hindi ends a sentence with the danda (।, ॥ for verse) or ? / !. Its "." is
+# not a sentence end: in the catalogue's Hindi it marks abbreviations and
+# initials (डॉ., एम., जे. के.) — splitting there would pause mid-name. A
+# Hindi sentence that does end in "." just shares a chunk with the next one.
+_BOUNDARY_HI = re.compile(r"([।॥!?]+[\"')\]”’]*)(\s+)")
+# What ends a sentence, for deciding whether a short paragraph is a heading.
+_TERMINAL = (".", "!", "?", "।", "॥")
 
 
 @dataclass
@@ -30,12 +39,14 @@ class Chunk:
     is_heading: bool = False
 
 
-def split_sentences(paragraph: str) -> List[str]:
+def split_sentences(paragraph: str, language: Optional[str] = None) -> List[str]:
+    hindi = is_hindi(language)
+    boundary = _BOUNDARY_HI if hindi else _BOUNDARY
     sentences: List[str] = []
     start = 0
-    for m in _BOUNDARY.finditer(paragraph):
+    for m in boundary.finditer(paragraph):
         candidate = paragraph[start : m.end(1)].strip()
-        if not candidate or _INITIAL.search(candidate):
+        if not candidate or (not hindi and _INITIAL.search(candidate)):
             continue
         sentences.append(candidate)
         start = m.end(2)
@@ -84,6 +95,7 @@ def chunk_text(
     max_chars: int = 300,
     heading_max_chars: int = 70,
     one_sentence_per_chunk: bool = True,
+    language: Optional[str] = None,
 ) -> List[Chunk]:
     """Chunk normalized text, flagging chunks that end a paragraph.
 
@@ -104,7 +116,7 @@ def chunk_text(
     for paragraph_index, paragraph in enumerate(paragraphs):
         pieces: List[str] = []
         cur = ""
-        for sentence in split_sentences(paragraph):
+        for sentence in split_sentences(paragraph, language):
             for piece in _split_long_sentence(sentence, max_chars):
                 if one_sentence_per_chunk:
                     # A sentence too long for one chunk still arrives here in
@@ -136,7 +148,7 @@ def chunk_text(
                         and len(piece) <= heading_max_chars
                         and (
                             # No terminal punctuation: "Introduction".
-                            not piece.rstrip().endswith((".", "!", "?"))
+                            not piece.rstrip().endswith(_TERMINAL)
                             # Or it opens the text, which is where the
                             # "<book> by <author>" line lives. Later on, a
                             # short paragraph ending in a full stop is prose —
