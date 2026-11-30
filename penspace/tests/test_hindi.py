@@ -56,6 +56,25 @@ class TestHindiNumbers:
     def test_numbers_in_hindi_text(self, text, spoken):
         assert normalize(text, "Hindi") == spoken
 
+    @pytest.mark.parametrize("text, spoken", [
+        # Review findings, 30 Nov 2026.
+        ("1984, जब वह आए।", "उन्नीस सौ चौरासी, जब वह आए।"),     # the comma (pause) survives
+        ("1, 2 और 3।", "एक, दो और तीन।"),
+        ("(1864, 1912)", "(अठारह सौ चौंसठ, उन्नीस सौ बारह)"),
+        ("₹500 करोड़ का सौदा।", "पाँच सौ करोड़ रुपये का सौदा।"),  # the unit after the scale word
+        ("₹2 लाख।", "दो लाख रुपये।"),
+        ("$5 billion की कंपनी।", "पाँच बिलियन डॉलर की कंपनी।"),
+        ("₹500 करोड़पति", "पाँच सौ रुपये करोड़पति"),              # not a scale word
+        ("1,984 लोग।", "एक हज़ार नौ सौ चौरासी लोग।"),             # a grouped number is not a year
+        ("4 वें दिन।", "चौथे दिन।"),                                # irregular ordinals
+        ("6 वीं बार।", "छठी बार।"),
+        ("1 वाँ।", "पहला।"),
+        ("2वीं।", "दूसरी।"),
+        ("5 वे लोग।", "पाँच वे लोग।"),                             # "they", not an ordinal
+    ])
+    def test_review_cases(self, text, spoken):
+        assert normalize(text, "Hindi") == spoken
+
     def test_numbers_glued_to_latin_letters_are_left_alone(self):
         assert normalize("B2B और MP3।", "Hindi") == "B2B और MP3।"
 
@@ -119,6 +138,24 @@ class TestEngineChoice:
             assert cfg.engine_for(language) == "qwen"
         assert cfg.model_path_for("Hindi") == "openbmb/VoxCPM2"
         assert cfg.model_path_for("English") == cfg.active_model_path
+
+    def test_the_hindi_code_picks_the_same_engine_as_the_name(self):
+        # normalize() treats "hi" as Hindi; the engine must agree, or Hindi
+        # text would go to Qwen under a Qwen render id.
+        assert Config().engine_for("hi") == "voxcpm"
+        assert Config().engine_for("en") == "qwen"
+
+    def test_lanes_sharing_a_runner_get_one_voxcpm(self, tmp_path):
+        import threading
+
+        runner = Runner(Config(), tmp_path)
+        seen = []
+        threads = [threading.Thread(target=lambda: seen.append(runner._engine("Hindi"))) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert len({id(e) for e in seen}) == 1
 
     def test_the_list_comes_from_the_environment(self, monkeypatch):
         monkeypatch.setenv("PENSPACE_VOXCPM_LANGUAGES", "")
@@ -266,6 +303,33 @@ class TestVoxCPMSynthesizer:
         out = list(_loaded(Config(), _FakeVoxCPM2()).iter_synthesize(["एक।"]))
         assert out[0].sample_rate == 24000
         assert abs(out[0].wav.size - 2400) <= 2
+
+
+class TestVoxCPMIsSerialised:
+    def test_two_lanes_never_generate_at_once(self):
+        # The model holds one static KV cache: concurrent generations would
+        # write into each other's.
+        import threading
+        import time
+
+        class Guarded(_FakeVoxCPM2):
+            active = 0
+            peak = 0
+            def generate_with_prompt_cache(self, **kw):
+                Guarded.active += 1
+                Guarded.peak = max(Guarded.peak, Guarded.active)
+                time.sleep(0.01)
+                Guarded.active -= 1
+                return super().generate_with_prompt_cache(**kw)
+
+        synth = _loaded(Config(voxcpm_sample_rate=0), Guarded())
+        lanes = [threading.Thread(target=lambda: list(synth.iter_synthesize(["एक।", "दो।", "तीन।"])))
+                 for _ in range(4)]
+        for t in lanes:
+            t.start()
+        for t in lanes:
+            t.join()
+        assert Guarded.peak == 1
 
 
 class TestHindiSkipsTheEnglishQAGate:

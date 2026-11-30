@@ -9,6 +9,11 @@ that matter:
 - The voice prompt is built ONCE (build_prompt_cache) and reused for every
   sentence, as Synthesizer.clone_prompt does for Qwen: re-encoding the
   reference per sentence would be slower and drift.
+- NOT safe to call from two threads at once: the model holds one static KV
+  cache (MiniCPM4 setup_cache, batch size 1) that every generation writes.
+  The worker's --concurrency shares one Runner across threads, so loading
+  and every generation hold a lock; Hindi sentences render one at a time
+  per pod however many lanes run.
 - VoxCPM2 speaks at 48 kHz. Output is resampled to cfg.voxcpm_sample_rate
   (24 kHz by default) so the chunk cache, trimming, stretch, loudness and
   encode see exactly what they see from Qwen.
@@ -20,6 +25,7 @@ on machines without it.
 from __future__ import annotations
 
 import logging
+import threading
 from typing import List, Optional
 
 import numpy as np
@@ -85,6 +91,7 @@ class VoxCPMSynthesizer:
         self._torch = None
         self._prompt_cache = None
         self._native_rate: Optional[int] = None
+        self._lock = threading.Lock()
         # Kept for the runner's per-chapter stage log; VoxCPM2 decodes inside
         # generate, so there is no separate decode stage to time.
         self.decode_seconds = 0.0
@@ -94,6 +101,10 @@ class VoxCPMSynthesizer:
         return self.cfg.voxcpm_sample_rate or (self._native_rate or 48000)
 
     def load(self):
+        with self._lock:
+            self._load_locked()
+
+    def _load_locked(self):
         if self._model is not None:
             return
         import torch
@@ -139,19 +150,21 @@ class VoxCPMSynthesizer:
         for offset, (index, text) in enumerate(zip(indices, texts)):
             if seed is not None:
                 # Vary per sentence so a retry does not reproduce a failure.
+                # (Global RNG: with --concurrency > 1 another lane may reseed it.)
                 self._torch.manual_seed(seed + offset)
             max_len = max_len_for(text)
-            wav, _, feat = tts.generate_with_prompt_cache(
-                target_text=text,
-                prompt_cache=self._prompt_cache,
-                max_len=max_len,
-                inference_timesteps=self.cfg.voxcpm_steps,
-                cfg_value=self.cfg.voxcpm_cfg,
-                # Upstream's guard against a sentence that runs on (audio far
-                # longer than its text): regenerate, at most twice.
-                retry_badcase=True,
-                retry_badcase_max_times=2,
-            )
+            with self._lock:
+                wav, _, feat = tts.generate_with_prompt_cache(
+                    target_text=text,
+                    prompt_cache=self._prompt_cache,
+                    max_len=max_len,
+                    inference_timesteps=self.cfg.voxcpm_steps,
+                    cfg_value=self.cfg.voxcpm_cfg,
+                    # Upstream's guard against a sentence that runs on (audio far
+                    # longer than its text): regenerate, at most twice.
+                    retry_badcase=True,
+                    retry_badcase_max_times=2,
+                )
             audio = np.asarray(wav.squeeze(0).float().cpu().numpy(), dtype=np.float32).reshape(-1)
             audio = resample(audio, self._native_rate, self.cfg.voxcpm_sample_rate)
             # Hitting the ceiling means the sentence was cut off (or ran on and

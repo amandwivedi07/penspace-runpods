@@ -13,6 +13,11 @@ DECODE_UPSAMPLE_RATE = 1920
 CODEC_HZ = SAMPLE_RATE / DECODE_UPSAMPLE_RATE  # 12.5 frames per second of audio
 
 
+# ISO code -> the lower-cased language name the backend sends, for engine_for.
+LANGUAGE_CODES = {"hi": "hindi", "en": "english", "de": "german", "fr": "french",
+                  "es": "spanish", "ja": "japanese"}
+
+
 def _env_str(key: str, default):
     return os.environ.get(key, default)
 
@@ -181,6 +186,9 @@ class Config:
     def engine_for(self, language: Optional[str]) -> str:
         """"voxcpm" for a language Qwen cannot speak, otherwise "qwen"."""
         wanted = (language or self.language or "").strip().lower()
+        # The backend sends model names ("Hindi"); a hand-written manifest may
+        # use the code. Both must pick the same engine as normalize() does.
+        wanted = LANGUAGE_CODES.get(wanted, wanted)
         return "voxcpm" if wanted in {l.strip().lower() for l in self.voxcpm_languages} else "qwen"
 
     def model_path_for(self, language: Optional[str]) -> str:

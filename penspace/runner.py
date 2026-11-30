@@ -12,6 +12,7 @@ import hashlib
 import json
 import logging
 import os
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -202,16 +203,20 @@ class Runner:
         # VoxCPM2, for languages Qwen cannot speak. Built on first use so a
         # pod that never sees such a job never imports or loads it.
         self._voxcpm = None
+        self._voxcpm_lock = threading.Lock()
         self.qa = QAGate(cfg) if cfg.qa_enabled else None
 
     def _engine(self, language: str):
         """The synthesizer that narrates [language]."""
         if self.cfg.engine_for(language) != "voxcpm":
             return self.synth
-        if self._voxcpm is None:
-            from .voxcpm_synth import VoxCPMSynthesizer
+        # Locked: worker lanes share this Runner, and two lanes building their
+        # own would load VoxCPM2 twice next to Qwen on one GPU.
+        with self._voxcpm_lock:
+            if self._voxcpm is None:
+                from .voxcpm_synth import VoxCPMSynthesizer
 
-            self._voxcpm = VoxCPMSynthesizer(self.cfg)
+                self._voxcpm = VoxCPMSynthesizer(self.cfg)
         return self._voxcpm
 
     def _render_settings(self, language: str) -> Dict:

@@ -238,6 +238,17 @@ What is different for Hindi:
   would fail every sentence and re-render each one twice. Listen instead.
 - One sentence per model call (no batching), so expect it to be slower per
   chapter than Qwen; `PENSPACE_BATCH_SIZE` does not apply.
+- **One Hindi sentence at a time per pod.** VoxCPM2 keeps a single KV cache on
+  the model, so generation is locked: `--concurrency` lanes still overlap CPU
+  work, but Hindi sentences never run in parallel.
+- **GPU memory.** VoxCPM2 is 2B parameters, ~8 GB (model card). A pod that has
+  already loaded Qwen at batch 24 and then gets a Hindi job holds both on one
+  24 GB card. For the first runs, use a pod that only renders Hindi.
+- **Quality is unproven.** The model card's own MiniMax-MLS Hindi table puts
+  VoxCPM2 at 19.7% WER (ElevenLabs 5.8%, MiniMax 7.0%). Listen before queuing
+  the catalogue.
+- The serverless image (`Dockerfile.serverless`) has VoxCPM2 too, for the
+  backend's push path; its weights download on a cold worker's first Hindi job.
 
 A Hindi chapter without the backend, straight to a local file:
 

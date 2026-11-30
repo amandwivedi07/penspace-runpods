@@ -87,20 +87,33 @@ def number(text: str) -> str:
 
 # A number not glued to Latin letters ("B2B", "MP3" stay as they are) and not
 # part of a larger number. \d matches Devanagari digits too, and int() reads them.
-_NUM = r"\d[\d,]*(?:\.\d+)?"
+# A comma belongs to the number only when a digit follows it ("10,00,000"), so
+# "1984, जब" keeps its comma — and its pause — after the number.
+_NUM = r"\d+(?:,\d+)*(?:\.\d+)?"
 _FREE = rf"(?<![A-Za-z\d.,])({_NUM})(?![A-Za-z\d])"
 _SCALE_SUFFIX = {"k": "हज़ार", "m": "मिलियन", "b": "बिलियन"}
 
 
+# A scale word written after the amount: the currency is said after it
+# ("₹500 करोड़" -> "पाँच सौ करोड़ रुपये", not "पाँच सौ रुपये करोड़").
+_ENGLISH_SCALE = {"million": "मिलियन", "billion": "बिलियन", "trillion": "ट्रिलियन"}
+_SCALE_WORDS = r"हज़ार|हजार|लाख|करोड़|करोड़|अरब|खरब|मिलियन|बिलियन|ट्रिलियन|million|billion|trillion"
+
+
 def _sub_currency(text: str) -> str:
     def repl(m):
-        amount, suffix = m.group(2), (m.group(3) or "").lower()
+        amount, suffix, word = m.group(2), (m.group(3) or "").lower(), m.group(4)
         unit = "डॉलर" if m.group(1) == "$" else "रुपये"
         scale = f" {_SCALE_SUFFIX[suffix]}" if suffix else ""
+        scale += f" {_ENGLISH_SCALE.get(word.lower(), word)}" if word else ""
         return f"{number(amount)}{scale} {unit}"
 
-    # "$20K", "$ 1000", "₹500", "Rs. 500"
-    return re.sub(rf"(\$|₹|Rs\.?)\s*({_NUM})([KkMmBb](?![A-Za-z]))?", repl, text)
+    # "$20K", "$ 1000", "₹500", "Rs. 500", "₹500 करोड़", "$5 billion"
+    return re.sub(
+        rf"(\$|₹|Rs\.?)\s*({_NUM})([KkMmBb](?![A-Za-z]))?(?:\s+({_SCALE_WORDS})(?=[\s,।॥?!.)\"'”’]|$))?",
+        repl,
+        text,
+    )
 
 
 def _sub_percent(text: str) -> str:
@@ -109,7 +122,7 @@ def _sub_percent(text: str) -> str:
 
 def _sub_multipliers(text: str) -> str:
     text = re.sub(rf"(?<![A-Za-z\d])({_NUM})\s*[xX×](?![A-Za-z])", lambda m: f"{number(m.group(1))} गुना", text)
-    return re.sub(r"(?<![A-Za-z\d])(\d[\d,]*)\+", lambda m: f"{number(m.group(1))} से अधिक", text)
+    return re.sub(r"(?<![A-Za-z\d])(\d+(?:,\d+)*)\+", lambda m: f"{number(m.group(1))} से अधिक", text)
 
 
 def _sub_year_ranges(text: str) -> str:
@@ -122,11 +135,37 @@ def _sub_year_ranges(text: str) -> str:
     return re.sub(r"(?<![\d.,])(\d{4})\s*[-–]\s*(\d{4})(?![\d])", repl, text)
 
 
+# 1-4 and 6 have their own ordinals; the rest add -वाँ/-वें/-वीं to the
+# cardinal. Keyed by the suffix's form: masculine, oblique/plural, feminine.
+_IRREGULAR_ORDINALS = {
+    1: ("पहला", "पहले", "पहली"),
+    2: ("दूसरा", "दूसरे", "दूसरी"),
+    3: ("तीसरा", "तीसरे", "तीसरी"),
+    4: ("चौथा", "चौथे", "चौथी"),
+    6: ("छठा", "छठे", "छठी"),
+}
+_ORDINAL_FORM = {"वाँ": 0, "वां": 0, "वें": 1, "वे": 1, "वीं": 2, "वी": 2}
+
+
+def _ordinal(n: int, suffix: str) -> str:
+    if n in _IRREGULAR_ORDINALS:
+        return _IRREGULAR_ORDINALS[n][_ORDINAL_FORM[suffix]]
+    return cardinal(n) + suffix
+
+
 def _sub_ordinals(text: str) -> str:
-    # "20 वीं सदी", "21वीं" -> "बीसवीं", "इक्कीसवीं": the suffix joins the word.
+    # "20 वीं सदी", "21वीं" -> "बीसवीं", "इक्कीसवीं"; "4 वें" -> "चौथे".
+    # Spaced, only the nasalised suffixes count: "5 वे लोग" is "5 they".
+    # Attached ("20वी"), the unmarked spellings count too.
+    end = r"(?=[\s,।॥?!)\"'”’]|$)"
+    text = re.sub(
+        rf"(?<![A-Za-z\d.,])(\d+)\s(वीं|वें|वाँ|वां){end}",
+        lambda m: _ordinal(int(m.group(1)), m.group(2)),
+        text,
+    )
     return re.sub(
-        r"(?<![A-Za-z\d.,])(\d+)\s?(वीं|वें|वाँ|वां|वी|वे)(?=[\s,।॥?!)\"'”’]|$)",
-        lambda m: cardinal(int(m.group(1))) + m.group(2),
+        rf"(?<![A-Za-z\d.,])(\d+)(वीं|वें|वाँ|वां|वी|वे){end}",
+        lambda m: _ordinal(int(m.group(1)), m.group(2)),
         text,
     )
 
@@ -136,7 +175,8 @@ def _sub_years(text: str) -> str:
         n = int(m.group(1))
         return year(n) if YEAR_MIN <= n <= YEAR_MAX else m.group(0)
 
-    return re.sub(r"(?<![A-Za-z\d.,])(\d{4})(?![A-Za-z\d,]|\.\d)", repl, text)
+    # Not when the four digits are part of a larger number ("1,984", "1984.5").
+    return re.sub(r"(?<![A-Za-z\d.,])(\d{4})(?![A-Za-z\d]|[.,]\d)", repl, text)
 
 
 def _sub_cardinals(text: str) -> str:

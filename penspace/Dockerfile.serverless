@@ -38,6 +38,17 @@ WORKDIR /app
 COPY penspace/requirements.txt penspace/requirements-serverless.txt /app/penspace/
 RUN pip install --no-cache-dir -r penspace/requirements-serverless.txt
 
+# VoxCPM2 for Hindi — the same install as the pod image (penspace/Dockerfile;
+# reasons in requirements-voxcpm.txt). The backend's push path sends Hindi jobs
+# here too, and without it every one failed on `import voxcpm`. Its weights are
+# not baked in: the first Hindi job on a cold worker downloads them.
+COPY penspace/requirements-voxcpm.txt /app/penspace/requirements-voxcpm.txt
+RUN pip freeze | grep -iE '^(torch|torchaudio|transformers|accelerate|numpy)==' > /tmp/qwen-pins.txt \
+    && pip install --no-cache-dir --no-deps "$(grep -E '^voxcpm==' penspace/requirements-voxcpm.txt)" \
+    && grep -vE '^(#|voxcpm==|$)' penspace/requirements-voxcpm.txt > /tmp/voxcpm-deps.txt \
+    && pip install --no-cache-dir -c /tmp/qwen-pins.txt -r /tmp/voxcpm-deps.txt \
+    && python -c "import qwen_tts, voxcpm; from voxcpm.model.voxcpm2 import VoxCPM2Model; print('qwen_tts + voxcpm import OK')"
+
 # FlashAttention 2 is attempted but NOT required.
 #
 # `resolve_attn` asks for flash_attention_2 on any CUDA device, so a failed
