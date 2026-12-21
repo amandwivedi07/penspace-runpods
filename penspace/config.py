@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, replace
 from typing import Optional
 
 # Fixed properties of Qwen3-TTS-Tokenizer-12Hz. See
@@ -173,6 +173,18 @@ class Config:
     # tuned at Qwen's 24 kHz, and 64 kbit/s spends its bits better at 24 kHz.
     # So its output is resampled to this. 0 keeps the model's native rate.
     voxcpm_sample_rate: int = SAMPLE_RATE
+    # Pacing for the VoxCPM2 languages, separate from the Qwen (English) pacing
+    # above so one pod can narrate both without either changing the other.
+    # Tuned by ear on Hindi books narrated with the Amit reference, Dec 2026:
+    # the English gaps (1200 before a heading, 1000 after, 200 in, 1200 out)
+    # with slightly longer sentence and paragraph pauses, at 0.95 speed.
+    voxcpm_sentence_gap_ms: int = 500
+    voxcpm_paragraph_gap_ms: int = 800
+    voxcpm_heading_lead_gap_ms: int = 1200
+    voxcpm_heading_gap_ms: int = 1000
+    voxcpm_lead_in_ms: int = 200
+    voxcpm_tail_ms: int = 1200
+    voxcpm_speech_rate: float = 0.95
 
     @property
     def is_clone(self) -> bool:
@@ -193,6 +205,26 @@ class Config:
 
     def model_path_for(self, language: Optional[str]) -> str:
         return self.voxcpm_model_path if self.engine_for(language) == "voxcpm" else self.active_model_path
+
+    def paced_for(self, language: Optional[str]) -> "Config":
+        """This config with the pauses and speed [language] is narrated at.
+
+        Qwen languages keep the shared fields above; a VoxCPM2 language gets
+        its own. Everything that assembles, ids or records a chapter reads
+        the pacing from here, never straight off the shared fields.
+        """
+        if self.engine_for(language) != "voxcpm":
+            return self
+        return replace(
+            self,
+            sentence_gap_ms=self.voxcpm_sentence_gap_ms,
+            paragraph_gap_ms=self.voxcpm_paragraph_gap_ms,
+            heading_lead_gap_ms=self.voxcpm_heading_lead_gap_ms,
+            heading_gap_ms=self.voxcpm_heading_gap_ms,
+            lead_in_ms=self.voxcpm_lead_in_ms,
+            tail_ms=self.voxcpm_tail_ms,
+            speech_rate=self.voxcpm_speech_rate,
+        )
 
     @property
     def voxcpm_reference(self) -> tuple:
@@ -265,6 +297,15 @@ class Config:
         c.voxcpm_cfg = _env_float("PENSPACE_VOXCPM_CFG", c.voxcpm_cfg)
         c.voxcpm_optimize = _env_bool("PENSPACE_VOXCPM_OPTIMIZE", c.voxcpm_optimize)
         c.voxcpm_sample_rate = _env_int("PENSPACE_VOXCPM_SAMPLE_RATE", c.voxcpm_sample_rate)
+        c.voxcpm_sentence_gap_ms = _env_int("PENSPACE_VOXCPM_SENTENCE_GAP_MS", c.voxcpm_sentence_gap_ms)
+        c.voxcpm_paragraph_gap_ms = _env_int("PENSPACE_VOXCPM_PARAGRAPH_GAP_MS", c.voxcpm_paragraph_gap_ms)
+        c.voxcpm_heading_lead_gap_ms = _env_int("PENSPACE_VOXCPM_HEADING_LEAD_GAP_MS", c.voxcpm_heading_lead_gap_ms)
+        c.voxcpm_heading_gap_ms = _env_int("PENSPACE_VOXCPM_HEADING_GAP_MS", c.voxcpm_heading_gap_ms)
+        c.voxcpm_lead_in_ms = _env_int("PENSPACE_VOXCPM_LEAD_IN_MS", c.voxcpm_lead_in_ms)
+        c.voxcpm_tail_ms = _env_int("PENSPACE_VOXCPM_TAIL_MS", c.voxcpm_tail_ms)
+        c.voxcpm_speech_rate = _env_float("PENSPACE_VOXCPM_SPEECH_RATE", c.voxcpm_speech_rate)
+        if not 0.5 <= c.voxcpm_speech_rate <= 2.0:
+            raise ValueError(f"PENSPACE_VOXCPM_SPEECH_RATE must be 0.5–2.0, got {c.voxcpm_speech_rate}")
         c.s3_bucket = _env_str("PENSPACE_S3_BUCKET", c.s3_bucket)
         c.s3_prefix = _env_str("PENSPACE_S3_PREFIX", c.s3_prefix)
         c.s3_region = _env_str("AWS_REGION", c.s3_region)

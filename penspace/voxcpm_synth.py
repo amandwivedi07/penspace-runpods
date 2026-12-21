@@ -25,6 +25,7 @@ on machines without it.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from typing import List, Optional
 
@@ -76,6 +77,25 @@ def prompt_args(cfg: Config) -> Optional[dict]:
     return args
 
 
+def check_reference(cfg: Config) -> None:
+    """Refuse to start when the reference recording is not on disk.
+
+    The images point PENSPACE_VOXCPM_REF_AUDIO at the Network Volume, where
+    the Hindi voice is copied by hand. A pod without it must fail its Hindi
+    jobs loudly, before downloading several GB of weights, not narrate them
+    in some other voice.
+    """
+    args = prompt_args(cfg)
+    if args is None:
+        return
+    path = args.get("reference_wav_path") or args.get("prompt_wav_path")
+    if not os.path.isfile(path):
+        raise FileNotFoundError(
+            f"Hindi voice reference not found at {path}. Copy amit_hindi_ref.wav "
+            "onto the Network Volume (DEPLOY_RUNPOD.md §5b) or set PENSPACE_VOXCPM_REF_AUDIO."
+        )
+
+
 def resample(wav: np.ndarray, source: int, target: int) -> np.ndarray:
     if not target or source == target or wav.size == 0:
         return wav
@@ -107,6 +127,7 @@ class VoxCPMSynthesizer:
     def _load_locked(self):
         if self._model is not None:
             return
+        check_reference(self.cfg)
         import torch
         from voxcpm import VoxCPM
 

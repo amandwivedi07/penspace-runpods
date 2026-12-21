@@ -225,7 +225,8 @@ class Runner:
         Deliberately a superset of the render id: pauses and speed are not in
         the id yet, which is exactly why they have to be written down here.
         """
-        c = self.cfg
+        # Paced for this language: Hindi records its own pauses and speed.
+        c = self.cfg.paced_for(language)
         voxcpm = c.engine_for(language) == "voxcpm"
         fingerprint = _voxcpm_fingerprint(c) if voxcpm else _reference_fingerprint(c)
         ref_audio = c.voxcpm_reference[0] if voxcpm else c.ref_audio
@@ -295,7 +296,7 @@ class Runner:
     def _voxcpm_render_id(self, normalized_text: str, language: str) -> str:
         """Its own id shape: everything that changes a VoxCPM2 recording, and a
         leading tag so it can never collide with a Qwen render's id."""
-        c = self.cfg
+        c = self.cfg.paced_for(language)
         fingerprint = "\x00".join([
             "voxcpm",
             normalized_text,
@@ -483,7 +484,7 @@ class Runner:
 
         mark = time.perf_counter()
         wav, sample_rate, timings = audio_mod.assemble(
-            list(audios.values()), chunks, self.cfg
+            list(audios.values()), chunks, self.cfg.paced_for(language)
         )
         stages["assemble"] = time.perf_counter() - mark
         mark = time.perf_counter()

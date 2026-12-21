@@ -113,6 +113,15 @@ COPY julian_ref_clean.mp3 /app/julian_ref_clean.mp3
 COPY julian_ref_cartesia.mp3 /app/julian_ref_cartesia.mp3
 COPY julian_ref_cartesia.txt /app/julian_ref_cartesia.txt
 
+# The Hindi narrator's reference for VoxCPM2 (the "Amit" voice), picked by ear
+# from nine samples on 10% Happier's introduction, Dec 2026: 32.5 s, 24 kHz
+# mono, timbre only (PENSPACE_VOXCPM_CLONE=reference), so no transcript.
+# NOT in the image: this repo and its image are public and the voice is not
+# ours to publish. It lives on the endpoint's Network Volume (/runpod-volume), copied there once
+# (DEPLOY_RUNPOD.md §5b). A Hindi job fails with a clear error if it is
+# missing, rather than narrating Hindi in Julian's voice.
+ENV PENSPACE_VOXCPM_REF_AUDIO=/runpod-volume/voices/amit_hindi_ref.wav
+
 RUN mkdir -p /work
 
 CMD ["python", "-u", "-m", "penspace.handler"]

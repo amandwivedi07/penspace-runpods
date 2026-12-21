@@ -218,10 +218,39 @@ job (several GB into `HF_HOME` on the volume the first time).
 |---|---|---|
 | `PENSPACE_VOXCPM_LANGUAGES` | `Hindi` | Job languages VoxCPM2 narrates. Empty = none. |
 | `PENSPACE_VOXCPM_CLONE` | `reference` | `reference` (timbre from `PENSPACE_REF_AUDIO`), `continuation` (+ its transcript), `both`, or `none` (the model's own voice). |
-| `PENSPACE_VOXCPM_REF_AUDIO` / `_REF_TEXT` | unset | A separate reference for Hindi (e.g. a native Hindi narrator). Unset = Julian. |
+| `PENSPACE_VOXCPM_REF_AUDIO` / `_REF_TEXT` | pod image: `/workspace/voices/amit_hindi_ref.wav`; serverless: `/runpod-volume/voices/amit_hindi_ref.wav` / unset | The Hindi narrator (the "Amit" voice), read from the Network Volume (see below). Unset (outside the images) = Julian. |
 | `PENSPACE_VOXCPM_STEPS` / `_CFG` | `10` / `2.0` | Upstream defaults. More steps = slower, sometimes cleaner. |
 | `PENSPACE_VOXCPM_OPTIMIZE` | off | `torch.compile` on load. |
 | `PENSPACE_VOXCPM_SAMPLE_RATE` | `24000` | VoxCPM2 speaks at 48 kHz; resampled so everything after synthesis matches Qwen's. `0` keeps 48 kHz. |
+| `PENSPACE_VOXCPM_SENTENCE_GAP_MS` / `_PARAGRAPH_GAP_MS` | `500` / `800` | Hindi pauses between sentences and paragraphs. |
+| `PENSPACE_VOXCPM_HEADING_LEAD_GAP_MS` / `_HEADING_GAP_MS` | `1200` / `1000` | Hindi pauses before and after a heading. |
+| `PENSPACE_VOXCPM_LEAD_IN_MS` / `_TAIL_MS` | `200` / `1200` | Hindi silence at the start and end of a chapter. |
+| `PENSPACE_VOXCPM_SPEECH_RATE` | `0.95` | Hindi speaking speed (0.5–2.0). Part of the Hindi render id. |
+
+**The Hindi voice lives on the volume, not in the image.** The repo and the
+image are public and the Amit voice is not ours to publish, so copy it onto the
+Network Volume once, before the first Hindi job:
+
+```bash
+# from the Mac (file: penspace_out/hindi-local/amit_ref.wav, 1.5 MB, sha256 0f2edaffb7522c80…)
+scp -P <port> -i ~/.ssh/id_ed25519 penspace_out/hindi-local/amit_ref.wav root@<host>:/tmp/
+# on the pod
+mkdir -p /workspace/voices && mv /tmp/amit_ref.wav /workspace/voices/amit_hindi_ref.wav
+```
+
+A serverless endpoint sees the same volume at `/runpod-volume`, so the file is
+`/runpod-volume/voices/amit_hindi_ref.wav` there. Without it a Hindi job fails
+with "Hindi voice reference not found" (English jobs are unaffected); the voice
+never silently falls back to Julian. Keep the exact bytes: the file's hash is
+part of every Hindi render id.
+
+**Hindi has its own pacing.** The `PENSPACE_SENTENCE_GAP_MS`, `_PARAGRAPH_GAP_MS`,
+`_HEADING_*`, `_LEAD_IN_MS`, `_TAIL_MS` and `PENSPACE_SPEECH_RATE` a pod sets for
+English do not reach Hindi chapters; use the `PENSPACE_VOXCPM_*` ones above. The
+defaults are what was tuned by ear in Dec 2026 (the English heading and edge
+silences, 500/800 between sentences/paragraphs, 0.95 speed), so a pod needs none
+of them set. Gaps are not in the render id (speed is): a changed gap needs the
+old render cleared to take effect on an already-rendered chapter.
 
 Every Hindi chapter records `engine: voxcpm`, the model and these settings in
 `renderSettings`, and gets its own render id, so changing any of them re-renders

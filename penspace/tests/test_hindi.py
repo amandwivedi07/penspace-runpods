@@ -16,7 +16,7 @@ from penspace.config import Config
 from penspace.normalize import normalize
 from penspace.runner import Runner, SummaryJob
 from penspace.synth import ChunkAudio
-from penspace.voxcpm_synth import VoxCPMSynthesizer, max_len_for, prompt_args
+from penspace.voxcpm_synth import VoxCPMSynthesizer, check_reference, max_len_for, prompt_args
 
 
 class TestHindiNumbers:
@@ -203,6 +203,35 @@ class TestVoiceReference:
             prompt_args(Config(ref_audio="/ref.mp3", voxcpm_clone_mode="continuation"))
 
 
+class TestVoiceOnTheVolume:
+    """The Hindi voice is copied onto the volume by hand; a pod without it must say so."""
+
+    def test_a_missing_voice_fails_before_the_model_loads(self, tmp_path):
+        cfg = Config(voxcpm_ref_audio=str(tmp_path / "voices" / "amit_hindi_ref.wav"))
+        with pytest.raises(FileNotFoundError, match="Hindi voice reference not found"):
+            check_reference(cfg)
+        with pytest.raises(FileNotFoundError):
+            VoxCPMSynthesizer(cfg).load()  # raises before importing torch or voxcpm
+
+    def test_a_voice_on_disk_passes(self, tmp_path):
+        ref = tmp_path / "amit_hindi_ref.wav"
+        ref.write_bytes(b"RIFF")
+        check_reference(Config(voxcpm_ref_audio=str(ref)))
+
+    def test_the_models_own_voice_needs_no_file(self):
+        check_reference(Config(voxcpm_clone_mode="none"))
+
+    def test_the_images_point_at_the_volume(self):
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[2]
+        pod = (root / "penspace" / "Dockerfile").read_text()
+        serverless = (root / "penspace" / "Dockerfile.serverless").read_text()
+        assert "ENV PENSPACE_VOXCPM_REF_AUDIO=/workspace/voices/amit_hindi_ref.wav" in pod
+        assert "ENV PENSPACE_VOXCPM_REF_AUDIO=/runpod-volume/voices/amit_hindi_ref.wav" in serverless
+        assert "amit" not in "".join(l for l in (pod + serverless).splitlines(True) if l.startswith("COPY"))
+
+
 class TestRenderIdentity:
     def _cfg(self, tmp_path, **kw):
         ref = tmp_path / "julian.mp3"
@@ -240,6 +269,80 @@ class TestRenderIdentity:
     def test_the_models_own_voice_records_no_reference(self, tmp_path):
         settings = Runner(self._cfg(tmp_path, voxcpm_clone_mode="none"), tmp_path)._render_settings("Hindi")
         assert settings["voice_ref"] is None and settings["voice_ref_sha"] is None
+
+
+class TestHindiPacing:
+    """Hindi has its own pauses and speed; English pods' settings never reach it."""
+
+    def test_defaults_are_the_tuned_hindi_pacing(self):
+        p = Config().paced_for("Hindi")
+        assert (p.sentence_gap_ms, p.paragraph_gap_ms) == (500, 800)
+        assert (p.heading_lead_gap_ms, p.heading_gap_ms) == (1200, 1000)
+        assert (p.lead_in_ms, p.tail_ms, p.speech_rate) == (200, 1200, 0.95)
+        assert Config().paced_for("hi").sentence_gap_ms == 500
+
+    def test_english_is_left_exactly_as_it_was(self):
+        cfg = Config()
+        assert cfg.paced_for("English") is cfg
+
+    def test_english_pod_settings_do_not_reach_hindi(self, monkeypatch):
+        for k, v in {"PENSPACE_SENTENCE_GAP_MS": "450", "PENSPACE_PARAGRAPH_GAP_MS": "700",
+                     "PENSPACE_TAIL_MS": "1500", "PENSPACE_SPEECH_RATE": "0.9"}.items():
+            monkeypatch.setenv(k, v)
+        cfg = Config.from_env()
+        english, hindi = cfg.paced_for("English"), cfg.paced_for("Hindi")
+        assert (english.sentence_gap_ms, english.paragraph_gap_ms, english.tail_ms, english.speech_rate) == (450, 700, 1500, 0.9)
+        assert (hindi.sentence_gap_ms, hindi.paragraph_gap_ms, hindi.tail_ms, hindi.speech_rate) == (500, 800, 1200, 0.95)
+
+    def test_hindi_pacing_comes_from_its_own_environment(self, monkeypatch):
+        monkeypatch.setenv("PENSPACE_VOXCPM_SENTENCE_GAP_MS", "600")
+        monkeypatch.setenv("PENSPACE_VOXCPM_SPEECH_RATE", "1.0")
+        cfg = Config.from_env()
+        assert cfg.paced_for("Hindi").sentence_gap_ms == 600
+        assert cfg.paced_for("Hindi").speech_rate == 1.0
+        assert cfg.paced_for("English").sentence_gap_ms == Config().sentence_gap_ms
+        monkeypatch.setenv("PENSPACE_VOXCPM_SPEECH_RATE", "3")
+        with pytest.raises(ValueError, match="PENSPACE_VOXCPM_SPEECH_RATE"):
+            Config.from_env()
+
+    def test_settings_record_the_pacing_each_language_got(self, tmp_path):
+        runner = Runner(Config(sentence_gap_ms=450, speech_rate=0.9), tmp_path)
+        hindi, english = runner._render_settings("Hindi"), runner._render_settings("English")
+        assert (hindi["sentence_gap_ms"], hindi["paragraph_gap_ms"], hindi["speech_rate"]) == (500, 800, 0.95)
+        assert (english["sentence_gap_ms"], english["speech_rate"]) == (450, 0.9)
+
+    def test_hindi_speed_is_in_the_hindi_id_only(self, tmp_path):
+        base = Runner(Config(), tmp_path)
+        slower = Runner(Config(voxcpm_speech_rate=0.9), tmp_path)
+        english_rate = Runner(Config(speech_rate=0.9), tmp_path)
+        assert base._render_id("पाठ।", "Hindi") != slower._render_id("पाठ।", "Hindi")
+        assert base._render_id("Text.", "English") == slower._render_id("Text.", "English")
+        assert base._render_id("पाठ।", "Hindi") == english_rate._render_id("पाठ।", "Hindi")
+
+    def test_a_hindi_chapter_is_assembled_with_hindi_gaps(self, tmp_path):
+        import json
+
+        tone = (0.3 * np.sin(np.linspace(0, 2000, 12000))).astype(np.float32)
+
+        class Engine:
+            decode_seconds = 0.0
+            def iter_synthesize(self, texts, indices, seed=None, speaker=None, language=None):
+                for i in indices:
+                    yield ChunkAudio(i, tone, 24000, False)
+
+        runner = Runner(Config(qa_enabled=False, sentence_gap_ms=450, paragraph_gap_ms=700), tmp_path)
+        runner._voxcpm = Engine()
+        text = "पहला वाक्य यहाँ है। दूसरा वाक्य यहाँ है।\n\nतीसरा वाक्य यहाँ है। चौथा वाक्य यहाँ है।"
+        result = runner.render(SummaryJob(id="ch", text=text, language="Hindi"))
+        timing = json.loads(result.timing_path.read_text())
+        c = timing["chunks"]
+        gaps = [round(b["start"] - a["end"], 2) for a, b in zip(c, c[1:])]
+        assert gaps == [0.5, 0.8, 0.5]
+        assert round(c[0]["start"], 2) == 0.2
+        assert round(timing["duration"] - c[-1]["end"], 1) == 1.2
+        # 0.5 s of speech played at 0.95 speed (≈0.526 s; ffmpeg's tempo filter rounds)
+        assert abs((c[0]["end"] - c[0]["start"]) - 0.5 / 0.95) < 0.01
+        assert timing["settings"]["speech_rate"] == 0.95
 
 
 class _Tensor:

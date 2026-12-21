@@ -115,6 +115,15 @@ COPY julian_ref_clean.mp3 /app/julian_ref_clean.mp3
 COPY julian_ref_cartesia.mp3 /app/julian_ref_cartesia.mp3
 COPY julian_ref_cartesia.txt /app/julian_ref_cartesia.txt
 
+# The Hindi narrator's reference for VoxCPM2 (the "Amit" voice), picked by ear
+# from nine samples on 10% Happier's introduction, Dec 2026: 32.5 s, 24 kHz
+# mono, timbre only (PENSPACE_VOXCPM_CLONE=reference), so no transcript.
+# NOT in the image: this repo and its image are public and the voice is not
+# ours to publish. It lives on the pod's Network Volume (/workspace), copied there once
+# (DEPLOY_RUNPOD.md §5b). A Hindi job fails with a clear error if it is
+# missing, rather than narrating Hindi in Julian's voice.
+ENV PENSPACE_VOXCPM_REF_AUDIO=/workspace/voices/amit_hindi_ref.wav
+
 # PENSPACE_WORK_DIR points here, and nothing else creates it. Without this the
 # worker dies on its first chapter with "No such file or directory" — which it
 # did, on a pod that was otherwise correct.
