@@ -8,7 +8,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 import numpy as np
 
@@ -76,8 +76,14 @@ def assemble(
     audios: List[ChunkAudio],
     chunks: List[Chunk],
     cfg: Config,
+    tempos: Optional[Dict[int, float]] = None,
 ) -> tuple[np.ndarray, int, List[ChunkTiming]]:
-    """Join chunks with paragraph-aware pauses, returning audio and a timing map."""
+    """Join chunks with paragraph-aware pauses, returning audio and a timing map.
+
+    [tempos] speeds individual chunks up on top of cfg.speech_rate (chunk
+    index -> factor): how a slow heading is brought to the body's pace.
+    """
+    tempos = tempos or {}
     by_index = {a.index: a for a in audios}
     sample_rate = audios[0].sample_rate
 
@@ -90,7 +96,7 @@ def assemble(
         if audio is None:
             raise KeyError(f"missing audio for chunk {chunk.index}")
 
-        wav = _stretch(_trim(audio.wav), sample_rate, cfg.speech_rate)
+        wav = _stretch(_trim(audio.wav), sample_rate, round(cfg.speech_rate * tempos.get(chunk.index, 1.0), 4))
         duration = len(wav) / sample_rate
         pieces.append(wav)
         timings.append(ChunkTiming(chunk.index, cursor, cursor + duration, chunk.text))

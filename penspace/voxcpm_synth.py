@@ -154,6 +154,21 @@ class VoxCPMSynthesizer:
                      args.get("reference_wav_path") or args.get("prompt_wav_path"))
             self._prompt_cache = tts.build_prompt_cache(**args)
 
+    def continuation_cache(self, wav_path: str, text: str):
+        """A prompt that carries on from [text] as spoken in [wav_path].
+
+        For header lines: generated on its own, "परिचय।" comes out slow and in a
+        voice of its own; generated as the next words after one of the
+        chapter's own sentences, it keeps that sentence's pace and pitch. The
+        narrator's reference stays in (same voice); only the context is added.
+        """
+        self.load()
+        reference = (prompt_args(self.cfg) or {}).get("reference_wav_path")
+        with self._lock:
+            return self._model.tts_model.build_prompt_cache(
+                reference_wav_path=reference, prompt_wav_path=wav_path, prompt_text=text,
+            )
+
     def iter_synthesize(
         self,
         texts: List[str],
@@ -161,9 +176,11 @@ class VoxCPMSynthesizer:
         seed: Optional[int] = None,
         speaker: Optional[str] = None,
         language: Optional[str] = None,
+        prompt_cache=None,
     ):
         """Yield ChunkAudio per sentence. `speaker` and `language` are unused:
-        the voice is the prompt, and VoxCPM2 reads the language off the text."""
+        the voice is the prompt, and VoxCPM2 reads the language off the text.
+        [prompt_cache] replaces the voice prompt for these sentences only."""
         self.load()
         if indices is None:
             indices = list(range(len(texts)))
@@ -177,7 +194,7 @@ class VoxCPMSynthesizer:
             with self._lock:
                 wav, _, feat = tts.generate_with_prompt_cache(
                     target_text=text,
-                    prompt_cache=self._prompt_cache,
+                    prompt_cache=self._prompt_cache if prompt_cache is None else prompt_cache,
                     max_len=max_len,
                     inference_timesteps=self.cfg.voxcpm_steps,
                     cfg_value=self.cfg.voxcpm_cfg,

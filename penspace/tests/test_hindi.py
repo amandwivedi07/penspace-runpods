@@ -462,3 +462,203 @@ class TestHindiSkipsTheEnglishQAGate:
         manifest = tmp_path / "m.jsonl"
         manifest.write_text('{"id": "a", "text": "पाठ।", "language": "Hindi"}\n')
         assert load_manifest(manifest) == [SummaryJob(id="a", text="पाठ।", language="Hindi")]
+
+
+class TestHeaderLines:
+    """Headings come out of VoxCPM2 slow and flat; the renderer picks the best
+    of a few takes and brings it up to the body's speed (headings.py)."""
+
+    CH1 = "किताब का नाम। लेखक द्वारा लिखित।\n\nपरिचय।\n\n" + " ".join(["यह शरीर का एक सामान्य वाक्य है।"] * 6)
+    INSIGHT = "अंतर्दृष्टि 7 में से 1।\n\n" + " ".join(["यह शरीर का एक सामान्य वाक्य है।"] * 6)
+
+    @staticmethod
+    def _speech(seconds, pause=0.0, sr=24000):
+        """A voiced tone of [seconds], with a silent gap of [pause] in the middle."""
+        n = int(sr * seconds / 2)
+        tone = (0.3 * np.sin(2 * np.pi * 150 * np.arange(n) / sr)).astype(np.float32)
+        return np.concatenate([tone, np.zeros(int(sr * pause), np.float32), tone])
+
+    def test_header_lines_are_headings_plus_the_opening(self):
+        from penspace.headings import header_indices
+
+        assert header_indices(chunk_text(self.CH1, language="Hindi")) == [0, 1, 2]
+        assert header_indices(chunk_text(self.INSIGHT, language="Hindi")) == [0]
+        assert header_indices(chunk_text("एक वाक्य। दूसरा वाक्य।", language="Hindi")) == []
+
+    def test_letters_skip_spaces_and_the_danda(self):
+        from penspace.headings import _letters
+
+        assert _letters("परिचय।") == 5 and _letters("अंतर्दृष्टि 7 में से 1।") == _letters("अंतर्दृष्टि7मेंसे1")
+        assert _letters("अंतर्दृष्टि") == len("अंतर्दृष्टि") - 2  # two viramas are not sounds
+        assert _letters("ज़") == 1  # nor is the nukta
+
+    def test_measure_finds_speed_and_a_break(self):
+        from penspace.headings import measure
+
+        smooth = measure(self._speech(1.0), 24000, "परिचय।")
+        broken = measure(self._speech(1.0, pause=0.4), 24000, "परिचय।")
+        assert abs(smooth.rate - 5.0) < 0.3
+        assert smooth.longest_pause < 0.05 and abs(broken.longest_pause - 0.4) < 0.05
+
+    def test_the_take_closest_to_the_body_wins(self):
+        from penspace.headings import Voice, pick, score
+
+        body = Voice(rate=15.0, pitch_range=0.0, longest_pause=0.0)
+        slow, right, broken = self._speech(1.0), self._speech(5 / 15), self._speech(5 / 15, pause=0.3)
+        takes = [(slow, 24000, "परिचय।", False), (broken, 24000, "परिचय।", False), (right, 24000, "परिचय।", False)]
+        assert pick(takes, body)[0] == 2
+        assert score(None, body) == float("inf")
+        assert score(Voice(15.0, 0.0, 0.0), body, truncated=True) == float("inf")
+
+    def test_tempo_meets_the_body_speed_within_the_cap_either_way(self):
+        from penspace.headings import Voice, tempo_for
+
+        body = Voice(rate=15.0, pitch_range=70.0, longest_pause=0.0)
+        assert tempo_for(Voice(13.0, 70.0, 0.0), body, 1.25) == round(15 / 13, 3)
+        assert tempo_for(Voice(9.0, 70.0, 0.0), body, 1.25) == 1.25  # slow: sped up, capped
+        assert tempo_for(Voice(17.0, 70.0, 0.0), body, 1.25) == round(15 / 17, 3)  # rushed: slowed
+        assert tempo_for(Voice(30.0, 70.0, 0.0), body, 1.25) == 0.8  # capped the other way too
+        assert tempo_for(Voice(9.0, 70.0, 0.0), body, 1.0) == 1.0  # off
+
+    def _engine(self, calls):
+        speech = self._speech
+
+        class Engine:
+            decode_seconds = 0.0
+            def continuation_cache(self, wav_path, text):
+                import os
+                assert os.path.exists(wav_path)  # the prompt is a sentence already on disk
+                calls.append(("continue", text))
+                return {"continues": text}
+            def iter_synthesize(self, texts, indices, seed=None, speaker=None, language=None, prompt_cache=None):
+                calls.append(seed)
+                for text, i in zip(texts, indices):
+                    body = not text.startswith(("परिचय", "किताब", "लेखक", "अंतर्दृष्टि"))
+                    # The body speaks at 15 letters/s. A header line generated
+                    # on its own is slow (9/s); continuing a sentence, close (13/s).
+                    rate = 15.0 if body else (13.0 if prompt_cache else 9.0)
+                    from penspace.headings import _letters
+                    letters = _letters(text)
+                    yield ChunkAudio(i, speech(letters / rate), 24000, False)
+        return Engine()
+
+    def test_a_chapter_gets_better_takes_at_the_body_speed(self, tmp_path):
+        import json
+
+        calls = []
+        runner = Runner(Config(qa_enabled=False), tmp_path)
+        runner._voxcpm = self._engine(calls)
+        result = runner.render(SummaryJob(id="ch01", text=self.CH1, language="Hindi"))
+        timing = json.loads(result.timing_path.read_text())
+
+        # The chapter, then 3 takes of the header lines continuing its first body sentence.
+        assert calls == [None, ("continue", "यह शरीर का एक सामान्य वाक्य है।"), 50_000, 100_000, 150_000]
+        lines = timing["header_lines"]
+        assert set(lines) == {"0", "1", "2"}
+        for line in lines.values():
+            assert line["takes"] == 3 and line["chose"] in (1, 2, 3) and line["continued_from"] == 3
+            assert abs(line["tempo"] - 15 / 13) < 0.02  # then brought up to the body's pace (10 ms frames)
+        assert timing["settings"]["heading_takes"] == 3 and timing["settings"]["heading_max_tempo"] == 1.25
+        assert (result.timing_path.parent / "headings.json").exists()
+
+        # Played faster: the heading's slot in the timing map is shorter than its take.
+        heading = next(c for c in timing["chunks"] if c["index"] == 2)
+        assert heading["end"] - heading["start"] < (5 / 13) / 0.95
+
+    def test_a_heading_regenerated_later_is_judged_again(self, tmp_path):
+        import json
+
+        calls = []
+        runner = Runner(Config(qa_enabled=False), tmp_path)
+        runner._voxcpm = self._engine(calls)
+        job = SummaryJob(id="ch", text=self.INSIGHT, language="Hindi")
+        first = runner.render(job)
+        out = first.timing_path.parent
+        # What the sentence check does to a garbled heading: delete it and render again.
+        (out / "chunks" / "0000.wav").unlink()
+        first.audio_path.unlink()
+        calls.clear()
+        second = runner.render(job)
+        assert calls == [None, ("continue", "यह शरीर का एक सामान्य वाक्य है।"), 50_000, 100_000, 150_000]
+        record = json.loads((out / "headings.json").read_text())["0"]
+        assert record["chose"] in (1, 2, 3) and abs(record["tempo"] - 15 / 13) < 0.02
+        assert json.loads(second.timing_path.read_text())["header_lines"]["0"] == record
+
+    def test_pitch_level_counts(self):
+        from penspace.headings import Voice, score
+
+        body = Voice(rate=15.0, pitch_range=70.0, longest_pause=0.0, pitch=116.0)
+        assert score(Voice(15.0, 70.0, 0.0, 116.0), body) < score(Voice(15.0, 70.0, 0.0, 140.0), body)
+
+    def test_a_resumed_chapter_does_not_take_its_headings_again(self, tmp_path):
+        calls = []
+        runner = Runner(Config(qa_enabled=False), tmp_path)
+        runner._voxcpm = self._engine(calls)
+        job = SummaryJob(id="ch", text=self.INSIGHT, language="Hindi")
+        first = runner.render(job)
+        first.audio_path.unlink()  # force a re-assembly from the cache
+        calls.clear()
+        runner.render(job)
+        assert calls == []
+
+    def test_off_switch_and_english_are_untouched(self, tmp_path):
+        calls = []
+        runner = Runner(Config(qa_enabled=False, voxcpm_heading_takes=0, voxcpm_heading_max_tempo=1.0), tmp_path)
+        runner._voxcpm = self._engine(calls)
+        result = runner.render(SummaryJob(id="ch", text=self.INSIGHT, language="Hindi"))
+        assert calls == [None] and "header_lines" not in result.timing_path.read_text()
+        assert Runner(Config(), tmp_path)._polish_headings(tmp_path, chunk_text(self.INSIGHT), {}, "English") == {}
+
+    def test_no_takes_still_matches_the_speed(self, tmp_path):
+        import json
+
+        calls = []
+        runner = Runner(Config(qa_enabled=False, voxcpm_heading_takes=0), tmp_path)
+        runner._voxcpm = self._engine(calls)
+        result = runner.render(SummaryJob(id="ch", text=self.INSIGHT, language="Hindi"))
+        line = json.loads(result.timing_path.read_text())["header_lines"]["0"]
+        assert calls == [None]  # nothing generated again
+        assert line["takes"] == 0 and line["chose"] == 0 and line["tempo"] == 1.25  # 9/s → capped
+
+    def test_unusable_takes_keep_the_original(self, tmp_path):
+        import json
+
+        calls = []
+        runner = Runner(Config(qa_enabled=False), tmp_path)
+        engine = self._engine(calls)
+        real = engine.iter_synthesize
+        def silent(texts, indices, prompt_cache=None, **kw):
+            for item in real(texts, indices, prompt_cache=prompt_cache, **kw):
+                if prompt_cache:
+                    item = ChunkAudio(item.index, np.zeros(2400, np.float32), 24000, False)
+                yield item
+        engine.iter_synthesize = silent
+        runner._voxcpm = engine
+        result = runner.render(SummaryJob(id="ch", text=self.INSIGHT, language="Hindi"))
+        line = json.loads(result.timing_path.read_text())["header_lines"]["0"]
+        assert line["chose"] == 0 and line["tempo"] == 1.25
+
+    def test_the_prompt_is_an_ordinary_body_sentence(self):
+        from penspace.headings import prompt_index
+
+        text = "अंतर्दृष्टि एक।\n\nछोटा वाक्य है। " + "यह एक सामान्य लंबाई का वाक्य है जो साठ अक्षरों से अधिक लंबा होना चाहिए यहाँ पर।" + " अंत।"
+        ch = chunk_text(text, language="Hindi")
+        i = prompt_index(ch, {0})
+        assert 60 <= len(ch[i].text) <= 160
+        assert prompt_index(ch[:1], {0}) is None
+
+    def test_heading_treatment_is_in_the_hindi_id(self, tmp_path):
+        a = Runner(Config(), tmp_path)._render_id("पाठ।", "Hindi")
+        assert a != Runner(Config(voxcpm_heading_takes=1), tmp_path)._render_id("पाठ।", "Hindi")
+        assert a != Runner(Config(voxcpm_heading_max_tempo=1.1), tmp_path)._render_id("पाठ।", "Hindi")
+        assert Runner(Config(), tmp_path)._render_id("Text.", "English") == \
+            Runner(Config(voxcpm_heading_takes=1), tmp_path)._render_id("Text.", "English")
+
+    def test_heading_settings_are_checked(self, monkeypatch):
+        monkeypatch.setenv("PENSPACE_VOXCPM_HEADING_TAKES", "11")
+        with pytest.raises(ValueError, match="HEADING_TAKES"):
+            Config.from_env()
+        monkeypatch.setenv("PENSPACE_VOXCPM_HEADING_TAKES", "3")
+        monkeypatch.setenv("PENSPACE_VOXCPM_HEADING_MAX_TEMPO", "0.9")
+        with pytest.raises(ValueError, match="HEADING_MAX_TEMPO"):
+            Config.from_env()

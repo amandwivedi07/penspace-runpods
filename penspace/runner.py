@@ -21,6 +21,7 @@ from typing import Dict, List, Optional
 import numpy as np
 
 from . import audio as audio_mod
+from . import headings
 from .chunker import Chunk, chunk_text
 from .config import Config
 from .normalize import normalize
@@ -31,6 +32,8 @@ from .synth import ChunkAudio, Synthesizer
 log = logging.getLogger(__name__)
 
 RETRY_SEED_BASE = 1_000
+# Extra takes of a header line; far from the retry seeds so they never repeat one.
+HEADING_SEED_BASE = 50_000
 
 
 @dataclass
@@ -260,6 +263,8 @@ class Runner:
                 "voxcpm_clone_mode": c.voxcpm_clone_mode,
                 "voxcpm_steps": c.voxcpm_steps,
                 "voxcpm_cfg": c.voxcpm_cfg,
+                "heading_takes": c.voxcpm_heading_takes,
+                "heading_max_tempo": c.voxcpm_heading_max_tempo,
                 "sample_rate": c.voxcpm_sample_rate or "native",
             })
         return settings
@@ -311,8 +316,80 @@ class Runner:
             str(c.target_lufs),
             c.bitrate,
             f"rate={c.speech_rate}",
+            f"headings=continue{c.voxcpm_heading_takes}x{c.voxcpm_heading_max_tempo}both",
         ])
         return hashlib.sha256(fingerprint.encode()).hexdigest()[:12]
+
+    # --- header lines (VoxCPM2) ---------------------------------------------
+
+    def _polish_headings(
+        self, out_dir: Path, chunks: List[Chunk], audios: Dict[int, ChunkAudio], language: str
+    ) -> Dict[str, dict]:
+        """Best-of-N takes for a chapter's header lines, and the tempo each is
+        played at; see headings.py. VoxCPM2 languages only — Qwen's headings
+        were never the problem. Returns {"<chunk index>": {"takes", "chose",
+        "tempo"}}, also kept in headings.json so a resumed render neither
+        re-generates nor re-judges a line it already settled.
+        """
+        c = self.cfg
+        if c.engine_for(language) != "voxcpm":
+            return {}
+        wanted = headings.header_indices(chunks)
+        if not wanted or (c.voxcpm_heading_takes <= 0 and c.voxcpm_heading_max_tempo <= 1.0):
+            return {}
+        path = out_dir / "headings.json"
+        record: Dict[str, dict] = json.loads(path.read_text()) if path.exists() else {}
+        # A line counts as settled only while its audio is the take that was
+        # judged: re-generated since (a garbled heading deleted and rendered
+        # again), it is judged again rather than given the old take's tempo.
+        todo = [i for i in wanted
+                if record.get(str(i), {}).get("audio") != headings.fingerprint(audios[i].wav)]
+        if todo:
+            by_index = {ch.index: ch for ch in chunks}
+            header = set(wanted)
+            body = headings.body_voice([
+                (audios[ch.index].wav, audios[ch.index].sample_rate, ch.text)
+                for ch in chunks if ch.index not in header
+            ])
+            if body is None:
+                log.info("no body sentences to match header lines against; left as generated")
+                return {}
+            prompt = headings.prompt_index(chunks, header) if c.voxcpm_heading_takes > 0 else None
+            # No takes asked for (or no sentence to continue from): judge the
+            # line as first generated, and only match its speed.
+            takes: Dict[int, List[ChunkAudio]] = {i: [] if prompt is not None else [audios[i]] for i in todo}
+            if prompt is not None:
+                engine = self._engine(language)
+                cache = engine.continuation_cache(str(self._chunk_path(out_dir, prompt)), by_index[prompt].text)
+                for k in range(1, c.voxcpm_heading_takes + 1):
+                    for item in engine.iter_synthesize(
+                        [by_index[i].text for i in todo], todo,
+                        seed=HEADING_SEED_BASE * k, language=language, prompt_cache=cache,
+                    ):
+                        takes[item.index].append(item)
+            for i in todo:
+                pos, voice = headings.pick(
+                    [(t.wav, t.sample_rate, by_index[i].text, t.truncated) for t in takes[i]], body
+                )
+                if voice is None and prompt is not None:
+                    # Every continuation take unusable: keep the original.
+                    pos, voice = None, headings.measure(audios[i].wav, audios[i].sample_rate, by_index[i].text)
+                elif prompt is not None:
+                    audios[i] = takes[i][pos]
+                    self._save_chunk(out_dir, audios[i])
+                tempo = headings.tempo_for(voice, body, c.voxcpm_heading_max_tempo) if voice else 1.0
+                record[str(i)] = {
+                    "takes": len(takes[i]) if prompt is not None else 0,
+                    "chose": pos + 1 if pos is not None and prompt is not None else 0,
+                    "continued_from": prompt,
+                    "tempo": tempo,
+                    "audio": headings.fingerprint(audios[i].wav),
+                }
+                log.info("header line %d %r: %s, played at %.2fx", i, by_index[i].text,
+                         f"take {pos + 1} of {len(takes[i])} continuing sentence {prompt}"
+                         if record[str(i)]["chose"] else "as first generated", tempo)
+            path.write_text(json.dumps(record, indent=2))
+        return {k: v for k, v in record.items() if int(k) in set(wanted)}
 
     # --- chunk-level cache -------------------------------------------------
 
@@ -483,8 +560,13 @@ class Runner:
         stages["generate"] = synth_s - stages["decode"]
 
         mark = time.perf_counter()
+        header_record = self._polish_headings(out_dir, chunks, audios, language)
+        stages["headings"] = time.perf_counter() - mark
+
+        mark = time.perf_counter()
         wav, sample_rate, timings = audio_mod.assemble(
-            list(audios.values()), chunks, self.cfg.paced_for(language)
+            list(audios.values()), chunks, self.cfg.paced_for(language),
+            tempos={int(i): r["tempo"] for i, r in header_record.items()},
         )
         stages["assemble"] = time.perf_counter() - mark
         mark = time.perf_counter()
@@ -516,6 +598,7 @@ class Runner:
                 "sample_rate": sample_rate,
                 "settings": settings,
                 "rendered_at": rendered_at,
+                **({"header_lines": header_record} if header_record else {}),
             },
         )
 

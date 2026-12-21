@@ -226,6 +226,19 @@ job (several GB into `HF_HOME` on the volume the first time).
 | `PENSPACE_VOXCPM_HEADING_LEAD_GAP_MS` / `_HEADING_GAP_MS` | `1200` / `1000` | Hindi pauses before and after a heading. |
 | `PENSPACE_VOXCPM_LEAD_IN_MS` / `_TAIL_MS` | `200` / `1200` | Hindi silence at the start and end of a chapter. |
 | `PENSPACE_VOXCPM_SPEECH_RATE` | `0.95` | Hindi speaking speed (0.5–2.0). Part of the Hindi render id. |
+| `PENSPACE_VOXCPM_HEADING_TAKES` | `3` | Takes generated of each header line (headings, and chapter 1's title and author), each continuing one of the chapter's own sentences; the one closest to the body's voice is kept. `0` = keep the line as first generated. |
+| `PENSPACE_VOXCPM_HEADING_MAX_TEMPO` | `1.25` | A header line is brought to the body's speaking speed, at most this much faster or slower. `1.0` = off. |
+
+**Headings get extra care.** VoxCPM2 reads a line as short as "परिचय।" in a
+voice of its own: measured over seven Hindi books, 27% slower than the body
+with almost no pitch movement, and the insight line 10% slower with a break in
+the middle of अंतर्दृष्टि. So each header line is generated three more times,
+each as the continuation of one of the chapter's own sentences (the model then
+keeps that sentence's pace and pitch), the take closest to the chapter's body
+(speed, pitch, no inner pause) is kept, and it is played up to the body's
+speed, by at most 25% either way (`penspace/headings.py`). It costs about 15 seconds a
+chapter on a Mac. What was chosen is in the timing
+map under `header_lines`.
 
 **The Hindi voice lives on the volume, not in the image.** The repo and the
 image are public and the Amit voice is not ours to publish, so copy it onto the

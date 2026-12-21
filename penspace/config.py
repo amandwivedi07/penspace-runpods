@@ -185,6 +185,14 @@ class Config:
     voxcpm_lead_in_ms: int = 200
     voxcpm_tail_ms: int = 1200
     voxcpm_speech_rate: float = 0.95
+    # Header lines (headings, and chapter 1's title and author) come out of
+    # VoxCPM2 slower and pitched unlike the body: see headings.py. Generate this
+    # many takes of each as a continuation of one of the chapter's own
+    # sentences, keep the one closest to the body's voice, then play it up to
+    # the body's speed, at most this much faster or slower. 0 takes keeps the
+    # line as first generated; 0 / 1.0 = off.
+    voxcpm_heading_takes: int = 3
+    voxcpm_heading_max_tempo: float = 1.25
 
     @property
     def is_clone(self) -> bool:
@@ -306,6 +314,12 @@ class Config:
         c.voxcpm_speech_rate = _env_float("PENSPACE_VOXCPM_SPEECH_RATE", c.voxcpm_speech_rate)
         if not 0.5 <= c.voxcpm_speech_rate <= 2.0:
             raise ValueError(f"PENSPACE_VOXCPM_SPEECH_RATE must be 0.5–2.0, got {c.voxcpm_speech_rate}")
+        c.voxcpm_heading_takes = _env_int("PENSPACE_VOXCPM_HEADING_TAKES", c.voxcpm_heading_takes)
+        c.voxcpm_heading_max_tempo = _env_float("PENSPACE_VOXCPM_HEADING_MAX_TEMPO", c.voxcpm_heading_max_tempo)
+        if not 0 <= c.voxcpm_heading_takes <= 10:
+            raise ValueError(f"PENSPACE_VOXCPM_HEADING_TAKES must be 0–10, got {c.voxcpm_heading_takes}")
+        if not 1.0 <= c.voxcpm_heading_max_tempo <= 2.0:
+            raise ValueError(f"PENSPACE_VOXCPM_HEADING_MAX_TEMPO must be 1.0–2.0, got {c.voxcpm_heading_max_tempo}")
         c.s3_bucket = _env_str("PENSPACE_S3_BUCKET", c.s3_bucket)
         c.s3_prefix = _env_str("PENSPACE_S3_PREFIX", c.s3_prefix)
         c.s3_region = _env_str("AWS_REGION", c.s3_region)
