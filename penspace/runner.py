@@ -16,7 +16,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 
@@ -34,6 +34,8 @@ log = logging.getLogger(__name__)
 RETRY_SEED_BASE = 1_000
 # Extra takes of a header line; far from the retry seeds so they never repeat one.
 HEADING_SEED_BASE = 50_000
+# And re-generated body sentences.
+BODY_SEED_BASE = 90_000
 
 
 @dataclass
@@ -265,21 +267,21 @@ class Runner:
                 "voxcpm_cfg": c.voxcpm_cfg,
                 "heading_takes": c.voxcpm_heading_takes,
                 "heading_max_tempo": c.voxcpm_heading_max_tempo,
+                "body_takes": c.voxcpm_body_takes,
+                "clause_gap_ms": c.clause_gap_ms,
                 "sample_rate": c.voxcpm_sample_rate or "native",
             })
         return settings
 
-    def _render_id(self, normalized_text: str, language: str, joined: bool = False) -> str:
+    def _render_id(self, normalized_text: str, language: str, chunks: Sequence[Chunk] = ()) -> str:
         """Identity of this render: change the text or the voice, get a new id.
 
-        [joined]: the chunker joined a short "!" / "?" piece to the next
-        sentence (Hindi, `join_short_exclaims`). Only then is it part of the
-        id: those chapters' chunks are numbered differently, and the chunk
-        cache is by number, so they need a new id — every other render keeps
-        the one it has.
+        For VoxCPM2 the way the text was cut into [chunks] is part of the id:
+        the chunk cache is by number, so a chapter cut differently by newer
+        code must not pick up sentences saved under the old numbering.
         """
         if self.cfg.engine_for(language) == "voxcpm":
-            return self._voxcpm_render_id(normalized_text, language, joined)
+            return self._voxcpm_render_id(normalized_text, language, chunks)
         fingerprint = "\x00".join(
             [
                 normalized_text,
@@ -302,11 +304,10 @@ class Runner:
             # Only when it is in use, so every render made at the model's own
             # pace keeps the id (and S3 key) it already has.
             + ([f"rate={self.cfg.speech_rate}"] if self.cfg.speech_rate != 1.0 else [])
-            + (["chunks=join-short-exclaims"] if joined else [])
         )
         return hashlib.sha256(fingerprint.encode()).hexdigest()[:12]
 
-    def _voxcpm_render_id(self, normalized_text: str, language: str, joined: bool = False) -> str:
+    def _voxcpm_render_id(self, normalized_text: str, language: str, chunks: Sequence[Chunk] = ()) -> str:
         """Its own id shape: everything that changes a VoxCPM2 recording, and a
         leading tag so it can never collide with a Qwen render's id."""
         c = self.cfg.paced_for(language)
@@ -325,8 +326,78 @@ class Runner:
             c.bitrate,
             f"rate={c.speech_rate}",
             f"headings=continue{c.voxcpm_heading_takes}x{c.voxcpm_heading_max_tempo}both",
-        ] + (["chunks=join-short-exclaims"] if joined else []))
+            f"body=continue{c.voxcpm_body_takes}",
+            "\x1f".join(ch.text for ch in chunks),
+        ])
         return hashlib.sha256(fingerprint.encode()).hexdigest()[:12]
+
+    # --- body sentences (VoxCPM2) --------------------------------------------
+
+    def _check_body(
+        self, out_dir: Path, chunks: List[Chunk], audios: Dict[int, ChunkAudio], language: str
+    ) -> tuple[Dict[str, dict], List[int]]:
+        """Re-generate body sentences that do not sound like their chapter.
+
+        VoxCPM2 draws every sentence afresh, and now and then one comes out in
+        another register whatever its text: no rule about where to cut can
+        prevent that, so each is measured (headings.off_voice). An outlier is
+        generated again as the continuation of a good sentence beside it, and
+        the take nearest the chapter's voice — the first one included — kept.
+
+        Returns ({"<chunk index>": what was wrong and what was done}, the
+        sentences with no usable audio at all). The second list is reported as
+        failed chunks, which the backend refuses to publish.
+        """
+        c = self.cfg
+        if c.engine_for(language) != "voxcpm":
+            return {}, []
+        if c.voxcpm_body_takes <= 0:
+            return {}, [i for i, a in audios.items() if a.truncated]
+        path = out_dir / "voice_checks.json"
+        record: Dict[str, dict] = json.loads(path.read_text()) if path.exists() else {}
+        header = set(headings.header_indices(chunks))
+        text = {ch.index: ch.text for ch in chunks if ch.index not in header}
+        voices = {i: headings.measure(audios[i].wav, audios[i].sample_rate, t) for i, t in text.items()}
+        heard = [v for v in voices.values() if v]
+        unusable = [i for i in text if voices[i] is None or audios[i].truncated]
+        if len(heard) < 5:
+            # Too few to say what this chapter's voice is.
+            return record, unusable
+        body = headings.typical(heard)
+
+        def why(i: int) -> str:
+            return headings.off_voice(voices[i], body, audios[i].truncated)
+
+        good = {i: t for i, t in text.items() if not why(i)}
+        todo = [i for i in text if why(i)
+                and record.get(str(i), {}).get("audio") != headings.fingerprint(audios[i].wav)]
+        engine = self._engine(language)
+        for i in todo:
+            first, best, tries = why(i), headings.distance(voices[i], body, audios[i].truncated), 0
+            # Tried in an earlier render: draw new takes, not the same ones.
+            before = record.get(str(i), {}).get("takes", 0)
+            near = headings.neighbour(i, good)
+            cache = engine.continuation_cache(str(self._chunk_path(out_dir, near)), text[near]) if near is not None else None
+            for round_ in range(1, 3):
+                for k in range(1, c.voxcpm_body_takes + 1):
+                    tries += 1
+                    take = next(iter(engine.iter_synthesize(
+                        [text[i]], [i], seed=BODY_SEED_BASE * round_ + k + i + 1000 * before, language=language, prompt_cache=cache)))
+                    voice = headings.measure(take.wav, take.sample_rate, text[i])
+                    d = headings.distance(voice, body, take.truncated)
+                    if d < best:
+                        best, audios[i], voices[i] = d, take, voice
+                if not why(i):
+                    break
+            left = why(i)
+            if voices[i] is not None and not audios[i].truncated:
+                self._save_chunk(out_dir, audios[i])
+            record[str(i)] = {"was": first, "takes": before + tries, "continued_from": near, "left": left,
+                              "audio": headings.fingerprint(audios[i].wav)}
+            path.write_text(json.dumps(record, ensure_ascii=False))
+            log.log(logging.WARNING if left else logging.INFO, "sentence %d sounded off (%s); %d takes, %s: %s",
+                    i, first, tries, f"still {left}" if left else "fixed", text[i][:60])
+        return record, [i for i in text if voices[i] is None or audios[i].truncated]
 
     # --- header lines (VoxCPM2) ---------------------------------------------
 
@@ -362,7 +433,12 @@ class Runner:
             if body is None:
                 log.info("no body sentences to match header lines against; left as generated")
                 return {}
-            prompt = headings.prompt_index(chunks, header) if c.voxcpm_heading_takes > 0 else None
+            # Never carry on from a sentence that itself still sounds off.
+            checks = out_dir / "voice_checks.json"
+            off = {int(i) for i, r in json.loads(checks.read_text()).items() if r["left"]} if checks.exists() else set()
+            # Nor from one that was cut off: it has no file to carry on from.
+            off |= {ch.index for ch in chunks if not self._chunk_path(out_dir, ch.index).exists()}
+            prompt = headings.prompt_index(chunks, header | off) if c.voxcpm_heading_takes > 0 else None
             # No takes asked for (or no sentence to continue from): judge the
             # line as first generated, and only match its speed.
             takes: Dict[int, List[ChunkAudio]] = {i: [] if prompt is not None else [audios[i]] for i in todo}
@@ -455,7 +531,10 @@ class Runner:
                 [c.text for c in todo], [c.index for c in todo], language=language
             ):
                 audios[item.index] = item
-                self._save_chunk(out_dir, item)
+                # A Hindi sentence that was cut off is not kept: the cache does
+                # not remember that it was, and a resumed render would trust it.
+                if engine is self.synth or not item.truncated:
+                    self._save_chunk(out_dir, item)
                 done += 1
                 if done % 10 == 0 or done == len(todo):
                     elapsed = time.perf_counter() - started
@@ -524,7 +603,7 @@ class Runner:
         if not chunks:
             raise ValueError(f"{job.id}: no text to synthesize after normalization")
 
-        render_id = self._render_id(text, language, joined=any(c.joined for c in chunks))
+        render_id = self._render_id(text, language, chunks)
         out_dir = self.work_dir / job.id / render_id
         out_dir.mkdir(parents=True, exist_ok=True)
         audio_path = out_dir / "audio.m4a"
@@ -536,8 +615,14 @@ class Runner:
             timing_key = render_key(self.cfg.s3_prefix, job.id, render_id, "timing.json")
 
         # Already rendered and uploaded: nothing to do.
-        if audio_path.exists() and (not self.storage or self.storage.exists(audio_key)):
-            existing = json.loads(timing_path.read_text()) if timing_path.exists() else {}
+        existing = json.loads(timing_path.read_text()) if timing_path.exists() else {}
+        # ...unless a sentence of it was cut off (Hindi). The backend refused
+        # that audio; "already rendered", with the failure forgotten, would
+        # have it published on the next Generate. Render it again instead.
+        if existing.get("failed_chunks"):
+            log.warning("%s: earlier render had unusable sentences %s, rendering again",
+                        job.id, existing["failed_chunks"])
+        elif audio_path.exists() and (not self.storage or self.storage.exists(audio_key)):
             log.info("%s already rendered (%s), skipping", job.id, render_id)
             return RenderResult(
                 id=job.id,
@@ -568,7 +653,13 @@ class Runner:
         stages["generate"] = synth_s - stages["decode"]
 
         mark = time.perf_counter()
+        voice_record, unusable = self._check_body(out_dir, chunks, audios, language)
         header_record = self._polish_headings(out_dir, chunks, audios, language)
+        if self.cfg.engine_for(language) == "voxcpm":
+            # Headings included: one still cut off after its takes counts too.
+            heads = set(headings.header_indices(chunks))
+            unusable = sorted((set(unusable) - heads) | {i for i in heads if audios[i].truncated})
+            failed = sorted(set(failed) | set(unusable))
         stages["headings"] = time.perf_counter() - mark
 
         mark = time.perf_counter()
@@ -607,6 +698,8 @@ class Runner:
                 "settings": settings,
                 "rendered_at": rendered_at,
                 **({"header_lines": header_record} if header_record else {}),
+                **({"voice_checks": voice_record} if voice_record else {}),
+                **({"failed_chunks": unusable} if unusable else {}),
             },
         )
 

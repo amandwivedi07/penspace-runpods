@@ -112,6 +112,8 @@ def assemble(
                 gap = cfg.heading_gap_ms
             elif chunk.ends_paragraph:
                 gap = cfg.paragraph_gap_ms
+            elif chunk.mid_sentence and cfg.clause_gap_ms is not None:
+                gap = cfg.clause_gap_ms
             else:
                 gap = cfg.sentence_gap_ms
             if chunks[i + 1].is_heading:

@@ -47,6 +47,16 @@ ABBREVIATIONS = [
     (r"इंक\.", "इंक"),
 ]
 
+# Initials, spelled as Hindi letter names: "जे. के. रोलिंग", "एंड्रू एस. ग्रोव".
+# The dot is dropped, or it is read as a stop in the middle of the name.
+_LETTER_NAMES = (
+    "डब्ल्यू|एक्स|क्यू|ज़ेड|जेड|वाई|एफ|एच|एल|एम|एन|एस|आई|आर|यू|वी|बी|सी|डी|जी|जे|के|पी|टी|ए|ई|ओ"
+)
+_INITIAL_DOT = re.compile(rf"(?<![\u0900-\u097fA-Za-z])({_LETTER_NAMES})\.(?=[\s,])")
+
+# Symbols the catalogue uses as words. "*" only ever hides a letter ("श*ट").
+_SYMBOLS = (("×", " गुणा "), ("=", " बराबर "), (">", " ग्रेटर दैन "), ("β", "बीटा"), ("*", ""), ("/", " "))
+
 # Sentence enders inside Hindi text: the danda and double danda.
 DANDA = "।"
 
@@ -199,3 +209,29 @@ def expand_abbreviations(text: str) -> str:
     for pattern, replacement in ABBREVIATIONS:
         text = re.sub(pattern, replacement, text)
     return text
+
+
+def drop_initial_dots(text: str) -> str:
+    return _INITIAL_DOT.sub(r"\1", text)
+
+
+def speak_symbols(text: str) -> str:
+    """After the numbers, which use some of these themselves ("10×")."""
+    for symbol, spoken in _SYMBOLS:
+        text = text.replace(symbol, spoken)
+    return text
+
+
+def plain_title_marks(text: str) -> str:
+    """A title's own "!" or "?" is part of a name, not a shout or a question:
+    "क्रश इट!।" -> "क्रश इट।", "व्हाट हैपन्ड टू यू? में" -> "व्हाट हैपन्ड टू यू में".
+
+    Only where the grammar proves it: before the danda the script adds, or
+    before a word no sentence starts with. Inside quotes it is left alone.
+    """
+    from .chunker import POSTPOSITIONS
+
+    # "पर" also starts sentences ("But…"), so a question before it keeps its mark.
+    text = re.sub(r"[!?]+(?=।)", "", text)
+    after = "|".join(sorted(POSTPOSITIONS - {"पर"}))
+    return re.sub(rf"[!?]+(?=[ \t]+(?:{after})(?![\u0900-\u097f]))", "", text)

@@ -291,8 +291,11 @@ def normalize(text: str, language: Optional[str] = None) -> str:
     text = _FOOTNOTE.sub("", text)
     if hindi:
         text = normalize_hi.expand_abbreviations(text)
+        text = normalize_hi.drop_initial_dots(text)
         text = normalize_hi.normalize_numbers(text)
+        text = normalize_hi.speak_symbols(text)
         text = normalize_punctuation(text, and_word="और")
+        text = normalize_hi.plain_title_marks(text)
     else:
         text = expand_abbreviations(text)
         text = normalize_numbers(text)

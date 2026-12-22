@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 
@@ -123,12 +123,13 @@ def body_voice(clips: Sequence[tuple]) -> Optional[Voice]:
     voices = [v for v in (measure(*c) for c in list(clips)[::step][:_BODY_SAMPLE]) if v]
     if not voices:
         return None
-    return Voice(
-        rate=float(np.median([v.rate for v in voices])),
-        pitch_range=float(np.median([v.pitch_range for v in voices])),
-        longest_pause=float(np.median([v.longest_pause for v in voices])),
-        pitch=float(np.median([v.pitch for v in voices])),
-    )
+    return typical(voices)
+
+
+def typical(voices: Sequence[Voice]) -> Voice:
+    """The voice of a chapter: the median of its sentences' measurements."""
+    return Voice(*(float(np.median([getattr(v, f) for v in voices]))
+                   for f in ("rate", "pitch_range", "longest_pause", "pitch")))
 
 
 def score(take: Optional[Voice], body: Voice, truncated: bool = False) -> float:
@@ -150,6 +151,53 @@ def score(take: Optional[Voice], body: Voice, truncated: bool = False) -> float:
         distance += 2.0 * abs(math.log(max(take.pitch, 30.0) / body.pitch))
     distance += 4.0 * max(0.0, take.longest_pause - _PAUSE_S)
     return distance
+
+
+# How far a body sentence may sit from its chapter before it is heard as a
+# different voice. Measured on 1,807 body sentences of 66 Hindi chapters
+# (22 Dec 2026): 98% are inside all three, and what is outside is what
+# listeners pointed at ("क्रश इट!" was 11 semitones up). A shorter limit would
+# re-generate ordinary expressive reading.
+MAX_SEMITONES = 4.0
+MAX_SPEED = 1.3
+MAX_PAUSE_S = 1.0
+
+
+def off_voice(voice: Optional[Voice], body: Voice, truncated: bool = False) -> str:
+    """Why this sentence does not sound like its chapter; "" when it does."""
+    if truncated:
+        return "cut off"
+    if voice is None:
+        return "no speech"
+    why = []
+    if body.pitch > 0 and voice.pitch > 0:
+        semitones = 12 * math.log2(voice.pitch / body.pitch)
+        if abs(semitones) > MAX_SEMITONES:
+            why.append(f"pitch {semitones:+.1f} semitones")
+    if not 1 / MAX_SPEED <= voice.rate / body.rate <= MAX_SPEED:
+        why.append(f"speed x{voice.rate / body.rate:.2f}")
+    if voice.longest_pause > MAX_PAUSE_S:
+        why.append(f"{voice.longest_pause:.1f} s silence inside")
+    return ", ".join(why)
+
+
+def distance(voice: Optional[Voice], body: Voice, truncated: bool = False) -> float:
+    """score() for a body sentence: its own commas are allowed to pause."""
+    if voice is None or truncated:
+        return math.inf
+    d = abs(math.log(voice.rate / body.rate))
+    if body.pitch > 0:
+        d += 2.0 * abs(math.log(max(voice.pitch, 30.0) / body.pitch))
+    return d + 4.0 * max(0.0, voice.longest_pause - MAX_PAUSE_S)
+
+
+def neighbour(index: int, good: Dict[int, str]) -> Optional[int]:
+    """The sentence to re-generate [index] as the continuation of: the nearest
+    good one of ordinary length, looking back first."""
+    usable = [i for i, text in good.items() if 60 <= len(text) <= 160 and i != index]
+    if not usable:
+        return None
+    return min(usable, key=lambda i: (abs(i - index) + (0.5 if i > index else 0)))
 
 
 def prompt_index(chunks: Sequence[Chunk], header: set) -> Optional[int]:

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import List, Optional
 
 from .normalize import is_hindi
 
@@ -26,11 +26,19 @@ _BOUNDARY = re.compile(r"([.!?][\"')\]]*)(\s+)")
 _BOUNDARY_HI = re.compile(r"([।॥!?]+[\"')\]”’]*)(\s+)")
 # What ends a sentence, for deciding whether a short paragraph is a heading.
 _TERMINAL = (".", "!", "?", "।", "॥")
-# A piece ending in "!" or "?" (closing quotes allowed), not in a danda.
-_EXCLAIMS = re.compile(r"[!?][\"')\]”’]*$")
+# "!" / "?" ending a piece, and the closing quotes or bracket after it if any.
+_EXCLAIMS = re.compile(r"[!?]([\"')\]”’]*)$")
+_OPENS_QUOTED = re.compile(r"^[\"'(\[“‘]")
 # Pieces this short that end in "!" / "?" are joined to the next sentence.
 SHORT_EXCLAIM_WORDS = 3
-
+# Words no Hindi sentence starts with: what comes before one is not finished,
+# whatever punctuation it ends in ("क्रश इट! में", "…सकते हैं?" के बजाय").
+POSTPOSITIONS = frozenset("के का की को से में पर ने तक द्वारा नामक वाला वाले वाली".split())
+# After a QUOTED question, these carry the sentence around the quote on.
+_AFTER_QUOTE = POSTPOSITIONS | frozenset(
+    "बल्कि और या है हैं हो था थी थे नहीं जैसे जैसा जैसी पूछना पूछने पूछकर पूछते पूछता पूछती पूछा पूछें पूछिए "
+    "कहना कहने कहकर कहते कहता कहती कहा कहें सोचना सोचने सोचकर सोचते सोचें चिल्लाना चिल्लाने चिल्लाकर".split()
+)
 
 @dataclass
 class Chunk:
@@ -41,8 +49,9 @@ class Chunk:
     # line rather than prose. It is followed by a longer pause, because a
     # heading read straight into the body sounds like one run-on sentence.
     is_heading: bool = False
-    # Holds a short "!" / "?" piece joined to the sentence after it.
-    joined: bool = False
+    # The sentence goes on in the next chunk: an over-long one cut at a comma.
+    # Hindi pauses there for a breath, not for a full stop.
+    mid_sentence: bool = False
 
 
 def split_sentences(paragraph: str, language: Optional[str] = None) -> List[str]:
@@ -62,36 +71,61 @@ def split_sentences(paragraph: str, language: Optional[str] = None) -> List[str]
     return sentences
 
 
-def join_short_exclaims(pieces: List[str], max_words: int = SHORT_EXCLAIM_WORDS) -> Tuple[List[str], List[bool]]:
-    """Join a piece of at most [max_words] words that ends in "!" or "?" to
-    the piece after it, in the same paragraph (Hindi, 22 Dec 2026).
+def _goes_on(piece: str, following: str) -> bool:
+    """Does the Hindi sentence in [piece], which ends in "!" or "?", carry on
+    into [following]? See join_unfinished."""
+    m = _EXCLAIMS.search(piece)
+    if not m:
+        return False
+    if len(piece.split()) <= SHORT_EXCLAIM_WORDS:
+        return True
+    words = following.split()
+    first = re.sub(r"[^\u0900-\u0963\u0970-\u097f]", "", words[0]) if words else ""
+    if m.group(1):
+        # A quotation with nothing before it is only part of a sentence:
+        # '"आपकी मृत्यु पर कौन रोएगा?" यह नहीं पूछता कि…'
+        return first in _AFTER_QUOTE or bool(_OPENS_QUOTED.match(piece))
+    return first in POSTPOSITIONS
 
-    The splitter ends a Hindi sentence at "!" and "?", which is right for
-    prose and wrong for a book title inside one: "…नहीं थे। क्रश इट! में वे
-    समझाते हैं कि…" became "क्रश इट!" on its own, and VoxCPM2, given two
-    words and an exclamation mark with nothing around them, shouted them at
-    twice the body's pitch, with a sentence gap cutting the sentence in two.
-    Joined, the model reads it as the start of the sentence it is. A real
-    short exclamation ("बिल्कुल नहीं! आगे…") loses only the gap after it.
 
-    A piece ending in a danda ("क्रश इट!।", the title line) is a sentence of
-    its own and is left alone, as is a short piece that ends its paragraph.
-    Returns the pieces and, for each, whether it holds a join.
+def join_unfinished(sentences: List[str]) -> List[str]:
+    """Undo the cuts split_sentences makes in the middle of a Hindi sentence.
+
+    It ends a sentence at every "!" and "?", which is right for prose and
+    wrong for a title or a quoted question inside one: "…नहीं थे। क्रश इट! में
+    वे समझाते हैं…" gave "क्रश इट!" on its own, and VoxCPM2, with two words and
+    an exclamation mark and nothing around them, shouted them at twice the
+    body's pitch, with a sentence gap cutting the sentence in two.
+
+    A piece ending in "!" / "?" is joined to the next when it is at most
+    SHORT_EXCLAIM_WORDS long (too little for the model to go on), when the
+    next begins with a word no sentence begins with, or when it ends a
+    quotation the sentence is still talking about. Measured on all 2,313 Hindi
+    chapters (22 Dec 2026). Joining two real sentences by mistake only costs
+    the gap between them: the model pauses there by itself.
     """
     out: List[str] = []
-    joined: List[bool] = []
-    carry = ""
-    for i, piece in enumerate(pieces):
-        text = f"{carry} {piece}" if carry else piece
-        carried = bool(carry)
-        carry = ""
-        is_last = i == len(pieces) - 1
-        if not is_last and len(piece.split()) <= max_words and _EXCLAIMS.search(piece.strip()):
-            carry = text
-            continue
-        out.append(text)
-        joined.append(carried)
-    return out, joined
+    for sentence in sentences:
+        if out and _goes_on(out[-1], sentence):
+            out[-1] = f"{out[-1]} {sentence}"
+        else:
+            out.append(sentence)
+    return out
+
+
+def _split_near_middle(sentence: str, max_chars: int) -> List[str]:
+    """Cut an over-long Hindi sentence at the clause boundary nearest its
+    middle, so neither part is a leftover of two or three words."""
+    if len(sentence) <= max_chars:
+        return [sentence]
+    for sep in ("; ", ", ", " "):
+        cuts = [m.start() + len(sep.rstrip()) for m in re.finditer(re.escape(sep), sentence)]
+        cuts = [c for c in cuts if max_chars / 4 <= c <= len(sentence) - max_chars / 4]
+        if cuts:
+            cut = min(cuts, key=lambda c: abs(c - len(sentence) / 2))
+            return (_split_near_middle(sentence[:cut].strip(), max_chars)
+                    + _split_near_middle(sentence[cut:].strip(), max_chars))
+    return [sentence]
 
 
 def _greedy_join(parts: List[str], sep: str, max_chars: int) -> List[str]:
@@ -154,10 +188,17 @@ def chunk_text(
 
     for paragraph_index, paragraph in enumerate(paragraphs):
         pieces: List[str] = []
+        unfinished: set = set()  # positions in `pieces` cut mid-sentence
         cur = ""
-        for sentence in split_sentences(paragraph, language):
-            for piece in _split_long_sentence(sentence, max_chars):
+        sentences = split_sentences(paragraph, language)
+        if hindi:
+            sentences = join_unfinished(sentences)
+        for sentence in sentences:
+            parts = (_split_near_middle if hindi else _split_long_sentence)(sentence, max_chars)
+            for n, piece in enumerate(parts):
                 if one_sentence_per_chunk:
+                    if hindi and n < len(parts) - 1:
+                        unfinished.add(len(pieces))
                     # A sentence too long for one chunk still arrives here in
                     # several pieces; each becomes its own chunk, which is the
                     # old behaviour for that case and the right one — the split
@@ -172,9 +213,6 @@ def chunk_text(
                     cur = piece
         if cur:
             pieces.append(cur)
-        joined = [False] * len(pieces)
-        if hindi:
-            pieces, joined = join_short_exclaims(pieces)
 
         for i, piece in enumerate(pieces):
             chunks.append(
@@ -182,7 +220,7 @@ def chunk_text(
                     index=len(chunks),
                     text=piece,
                     ends_paragraph=(i == len(pieces) - 1),
-                    joined=joined[i],
+                    mid_sentence=i in unfinished,
                     # One short piece standing alone as its whole paragraph.
                     # A long paragraph that happens to fit in one chunk is
                     # prose, not a heading, hence the length test as well.
@@ -198,7 +236,11 @@ def chunk_text(
                             # "Small habits compound." is a sentence, not a
                             # heading, and pausing a second after it is worse
                             # than not pausing at all.
-                            or paragraph_index < 2
+                            # In Hindi the second paragraph counts only while
+                            # no heading has been read: that is chapter 1's
+                            # "परिचय।". After "अंतर्दृष्टि 5 में से 2।" it is
+                            # the body, however short.
+                            or paragraph_index < (1 if hindi and chunks and chunks[0].is_heading else 2)
                         )
                     ),
                 )

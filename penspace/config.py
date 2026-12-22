@@ -98,6 +98,9 @@ class Config:
     # listener gets. Too short reads as clipped, not as brisk.
     sentence_gap_ms: int = 380
     paragraph_gap_ms: int = 750
+    # Between the parts of one over-long sentence cut at a comma. None = the
+    # sentence gap, as English has always had.
+    clause_gap_ms: Optional[int] = None
     # A heading — a chapter title, or the "<book> by <author>" line that opens
     # a summary — is a short paragraph of its own, and running it into the body
     # at a normal paragraph gap is what made "...by James Clear. Introduction."
@@ -180,6 +183,7 @@ class Config:
     # with slightly longer sentence and paragraph pauses, at 0.95 speed.
     voxcpm_sentence_gap_ms: int = 500
     voxcpm_paragraph_gap_ms: int = 800
+    voxcpm_clause_gap_ms: int = 200
     voxcpm_heading_lead_gap_ms: int = 1200
     voxcpm_heading_gap_ms: int = 1000
     voxcpm_lead_in_ms: int = 200
@@ -193,6 +197,10 @@ class Config:
     # line as first generated; 0 / 1.0 = off.
     voxcpm_heading_takes: int = 3
     voxcpm_heading_max_tempo: float = 1.25
+    # Every body sentence is measured against its chapter, and one that sounds
+    # like somebody else (pitch, speed, a hole in the middle, cut off) is
+    # generated again, this many takes a round for at most two rounds. 0 = off.
+    voxcpm_body_takes: int = 3
 
     @property
     def is_clone(self) -> bool:
@@ -227,6 +235,7 @@ class Config:
             self,
             sentence_gap_ms=self.voxcpm_sentence_gap_ms,
             paragraph_gap_ms=self.voxcpm_paragraph_gap_ms,
+            clause_gap_ms=self.voxcpm_clause_gap_ms,
             heading_lead_gap_ms=self.voxcpm_heading_lead_gap_ms,
             heading_gap_ms=self.voxcpm_heading_gap_ms,
             lead_in_ms=self.voxcpm_lead_in_ms,
@@ -307,6 +316,10 @@ class Config:
         c.voxcpm_sample_rate = _env_int("PENSPACE_VOXCPM_SAMPLE_RATE", c.voxcpm_sample_rate)
         c.voxcpm_sentence_gap_ms = _env_int("PENSPACE_VOXCPM_SENTENCE_GAP_MS", c.voxcpm_sentence_gap_ms)
         c.voxcpm_paragraph_gap_ms = _env_int("PENSPACE_VOXCPM_PARAGRAPH_GAP_MS", c.voxcpm_paragraph_gap_ms)
+        c.voxcpm_clause_gap_ms = _env_int("PENSPACE_VOXCPM_CLAUSE_GAP_MS", c.voxcpm_clause_gap_ms)
+        c.voxcpm_body_takes = _env_int("PENSPACE_VOXCPM_BODY_TAKES", c.voxcpm_body_takes)
+        if not 0 <= c.voxcpm_body_takes <= 10:
+            raise ValueError(f"PENSPACE_VOXCPM_BODY_TAKES must be 0–10, got {c.voxcpm_body_takes}")
         c.voxcpm_heading_lead_gap_ms = _env_int("PENSPACE_VOXCPM_HEADING_LEAD_GAP_MS", c.voxcpm_heading_lead_gap_ms)
         c.voxcpm_heading_gap_ms = _env_int("PENSPACE_VOXCPM_HEADING_GAP_MS", c.voxcpm_heading_gap_ms)
         c.voxcpm_lead_in_ms = _env_int("PENSPACE_VOXCPM_LEAD_IN_MS", c.voxcpm_lead_in_ms)

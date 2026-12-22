@@ -223,11 +223,13 @@ job (several GB into `HF_HOME` on the volume the first time).
 | `PENSPACE_VOXCPM_OPTIMIZE` | off | `torch.compile` on load. |
 | `PENSPACE_VOXCPM_SAMPLE_RATE` | `24000` | VoxCPM2 speaks at 48 kHz; resampled so everything after synthesis matches Qwen's. `0` keeps 48 kHz. |
 | `PENSPACE_VOXCPM_SENTENCE_GAP_MS` / `_PARAGRAPH_GAP_MS` | `500` / `800` | Hindi pauses between sentences and paragraphs. |
+| `PENSPACE_VOXCPM_CLAUSE_GAP_MS` | `200` | Pause between the parts of one over-long sentence cut at a comma. |
 | `PENSPACE_VOXCPM_HEADING_LEAD_GAP_MS` / `_HEADING_GAP_MS` | `1200` / `1000` | Hindi pauses before and after a heading. |
 | `PENSPACE_VOXCPM_LEAD_IN_MS` / `_TAIL_MS` | `200` / `1200` | Hindi silence at the start and end of a chapter. |
 | `PENSPACE_VOXCPM_SPEECH_RATE` | `0.95` | Hindi speaking speed (0.5–2.0). Part of the Hindi render id. |
 | `PENSPACE_VOXCPM_HEADING_TAKES` | `3` | Takes generated of each header line (headings, and chapter 1's title and author), each continuing one of the chapter's own sentences; the one closest to the body's voice is kept. `0` = keep the line as first generated. |
 | `PENSPACE_VOXCPM_HEADING_MAX_TEMPO` | `1.25` | A header line is brought to the body's speaking speed, at most this much faster or slower. `1.0` = off. |
+| `PENSPACE_VOXCPM_BODY_TAKES` | `3` | A body sentence that does not sound like its chapter is generated again, this many takes a round, at most two rounds. `0` = no check. |
 
 **Headings get extra care.** VoxCPM2 reads a line as short as "परिचय।" in a
 voice of its own: measured over seven Hindi books, 27% slower than the body
@@ -265,6 +267,17 @@ silences, 500/800 between sentences/paragraphs, 0.95 speed), so a pod needs none
 of them set. Gaps are not in the render id (speed is): a changed gap needs the
 old render cleared to take effect on an already-rendered chapter.
 
+**Every other sentence is checked too** (`Runner._check_body`,
+`headings.off_voice`). VoxCPM2 draws each sentence afresh and about 2 in 100
+come out in another register: more than 4 semitones from the chapter's pitch,
+more than 1.3x its speed either way, over a second of silence inside, or cut
+off. Such a sentence is generated again as the continuation of a good one
+beside it and the closest take kept; the timing map lists it under
+`voice_checks` (`left` is empty when it was fixed). A sentence still cut off
+after that is in `failed_chunks`, which the backend refuses to publish, and
+asking for the chapter again renders it again. The check hears pitch, speed
+and silence. It cannot hear a mispronounced word.
+
 Every Hindi chapter records `engine: voxcpm`, the model and these settings in
 `renderSettings`, and gets its own render id, so changing any of them re-renders
 rather than serving an old file.
@@ -273,6 +286,10 @@ What is different for Hindi:
 
 - **Sentences end at "।"**, not ".". In the catalogue's Hindi a "." is an
   abbreviation or initial (डॉ., जे. के.), so splitting there paused mid-name.
+- **A "!" or "?" inside a sentence does not end it** (`join_unfinished`,
+  `plain_title_marks`): a title ("क्रश इट! में वे…") or a quoted question
+  ("…सकते हैं?" के बजाय) stays in its sentence. Cut there, a two-word title was
+  generated alone and shouted at twice the body's pitch.
 - **Numbers are spoken in Hindi** (`normalize_hi.py`, Indian grouping: हज़ार,
   लाख, करोड़): "20 वीं" → बीसवीं, 1984 → उन्नीस सौ चौरासी, 99% → निन्यानबे
   प्रतिशत, $20K → बीस हज़ार डॉलर. The English rules (Dr. → Doctor) never run.
