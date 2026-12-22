@@ -1,0 +1,21 @@
+# VoxCPM2 (openbmb, Apache-2.0) — narrates the languages Qwen3-TTS cannot
+# (Hindi). Installed by the Dockerfile with --no-deps, then this file's other
+# lines under constraints that pin torch / torchaudio / transformers /
+# accelerate / numpy to what qwen-tts already installed.
+#
+# Why --no-deps: voxcpm 2.0.3 declares its web demo and training stack as
+# hard dependencies (gradio 6, funasr, modelscope, datasets, torchcodec,
+# spaces, matplotlib). None of it is imported when generating with VoxCPM2
+# from a local prompt (checked against the 2.0.3 wheel: the inference path
+# imports torch, torchaudio, transformers, librosa, einops, pydantic, tqdm,
+# safetensors, huggingface_hub; wetext/inflect only for its own text
+# normalizer, which we do not use). torchcodec in particular must match the
+# torch build exactly and would otherwise be resolved to the newest release.
+voxcpm==2.0.3
+
+# Its inference-time imports that the Qwen stack may not already provide.
+einops
+pydantic>=2
+tqdm
+safetensors
+huggingface_hub

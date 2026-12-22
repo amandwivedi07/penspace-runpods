@@ -206,6 +206,116 @@ un-caps from the Apple-Silicon limit of 4 back to 8.
 
 ---
 
+## 5b. Hindi (VoxCPM2)
+
+Qwen3-TTS speaks ten languages and Hindi is not one of them. A job whose
+language is "Hindi" is narrated by **VoxCPM2** (`openbmb/VoxCPM2`, Apache-2.0)
+instead; every other language stays on Qwen, unchanged. The same image and the
+same worker do both — VoxCPM2 is loaded only when a pod claims its first Hindi
+job (several GB into `HF_HOME` on the volume the first time).
+
+| Env | Default | What it does |
+|---|---|---|
+| `PENSPACE_VOXCPM_LANGUAGES` | `Hindi` | Job languages VoxCPM2 narrates. Empty = none. |
+| `PENSPACE_VOXCPM_CLONE` | `reference` | `reference` (timbre from `PENSPACE_REF_AUDIO`), `continuation` (+ its transcript), `both`, or `none` (the model's own voice). |
+| `PENSPACE_VOXCPM_REF_AUDIO` / `_REF_TEXT` | pod image: `/workspace/voices/amit_hindi_ref.wav`; serverless: `/runpod-volume/voices/amit_hindi_ref.wav` / unset | The Hindi narrator (the "Amit" voice), read from the Network Volume (see below). Unset (outside the images) = Julian. |
+| `PENSPACE_VOXCPM_STEPS` / `_CFG` | `10` / `2.0` | Upstream defaults. More steps = slower, sometimes cleaner. |
+| `PENSPACE_VOXCPM_OPTIMIZE` | off | `torch.compile` on load. |
+| `PENSPACE_VOXCPM_SAMPLE_RATE` | `24000` | VoxCPM2 speaks at 48 kHz; resampled so everything after synthesis matches Qwen's. `0` keeps 48 kHz. |
+| `PENSPACE_VOXCPM_SENTENCE_GAP_MS` / `_PARAGRAPH_GAP_MS` | `500` / `800` | Hindi pauses between sentences and paragraphs. |
+| `PENSPACE_VOXCPM_CLAUSE_GAP_MS` | `200` | Pause between the parts of one over-long sentence cut at a comma. |
+| `PENSPACE_VOXCPM_HEADING_LEAD_GAP_MS` / `_HEADING_GAP_MS` | `1200` / `1000` | Hindi pauses before and after a heading. |
+| `PENSPACE_VOXCPM_LEAD_IN_MS` / `_TAIL_MS` | `200` / `1200` | Hindi silence at the start and end of a chapter. |
+| `PENSPACE_VOXCPM_SPEECH_RATE` | `0.95` | Hindi speaking speed (0.5–2.0). Part of the Hindi render id. |
+| `PENSPACE_VOXCPM_HEADING_TAKES` | `3` | Takes generated of each header line (headings, and chapter 1's title and author), each continuing one of the chapter's own sentences; the one closest to the body's voice is kept. `0` = keep the line as first generated. |
+| `PENSPACE_VOXCPM_HEADING_MAX_TEMPO` | `1.25` | A header line is brought to the body's speaking speed, at most this much faster or slower. `1.0` = off. |
+| `PENSPACE_VOXCPM_BODY_TAKES` | `3` | A body sentence that does not sound like its chapter is generated again, this many takes a round, at most two rounds. `0` = no check. |
+
+**Headings get extra care.** VoxCPM2 reads a line as short as "परिचय।" in a
+voice of its own: measured over seven Hindi books, 27% slower than the body
+with almost no pitch movement, and the insight line 10% slower with a break in
+the middle of अंतर्दृष्टि. So each header line is generated three more times,
+each as the continuation of one of the chapter's own sentences (the model then
+keeps that sentence's pace and pitch), the take closest to the chapter's body
+(speed, pitch, no inner pause) is kept, and it is played up to the body's
+speed, by at most 25% either way (`penspace/headings.py`). It costs about 15 seconds a
+chapter on a Mac. What was chosen is in the timing
+map under `header_lines`.
+
+**The Hindi voice lives on the volume, not in the image.** The repo and the
+image are public and the Amit voice is not ours to publish, so copy it onto the
+Network Volume once, before the first Hindi job:
+
+```bash
+# from the Mac (file: penspace_out/hindi-local/amit_ref.wav, 1.5 MB, sha256 0f2edaffb7522c80…)
+scp -P <port> -i ~/.ssh/id_ed25519 penspace_out/hindi-local/amit_ref.wav root@<host>:/tmp/
+# on the pod
+mkdir -p /workspace/voices && mv /tmp/amit_ref.wav /workspace/voices/amit_hindi_ref.wav
+```
+
+A serverless endpoint sees the same volume at `/runpod-volume`, so the file is
+`/runpod-volume/voices/amit_hindi_ref.wav` there. Without it a Hindi job fails
+with "Hindi voice reference not found" (English jobs are unaffected); the voice
+never silently falls back to Julian. Keep the exact bytes: the file's hash is
+part of every Hindi render id.
+
+**Hindi has its own pacing.** The `PENSPACE_SENTENCE_GAP_MS`, `_PARAGRAPH_GAP_MS`,
+`_HEADING_*`, `_LEAD_IN_MS`, `_TAIL_MS` and `PENSPACE_SPEECH_RATE` a pod sets for
+English do not reach Hindi chapters; use the `PENSPACE_VOXCPM_*` ones above. The
+defaults are what was tuned by ear in Dec 2026 (the English heading and edge
+silences, 500/800 between sentences/paragraphs, 0.95 speed), so a pod needs none
+of them set. Gaps are not in the render id (speed is): a changed gap needs the
+old render cleared to take effect on an already-rendered chapter.
+
+**Every other sentence is checked too** (`Runner._check_body`,
+`headings.off_voice`). VoxCPM2 draws each sentence afresh and about 2 in 100
+come out in another register: more than 4 semitones from the chapter's pitch,
+more than 1.3x its speed either way, over a second of silence inside, or cut
+off. Such a sentence is generated again as the continuation of a good one
+beside it and the closest take kept; the timing map lists it under
+`voice_checks` (`left` is empty when it was fixed). A sentence still cut off
+after that is in `failed_chunks`, which the backend refuses to publish, and
+asking for the chapter again renders it again. The check hears pitch, speed
+and silence. It cannot hear a mispronounced word.
+
+Every Hindi chapter records `engine: voxcpm`, the model and these settings in
+`renderSettings`, and gets its own render id, so changing any of them re-renders
+rather than serving an old file.
+
+What is different for Hindi:
+
+- **Sentences end at "।"**, not ".". In the catalogue's Hindi a "." is an
+  abbreviation or initial (डॉ., जे. के.), so splitting there paused mid-name.
+- **A "!" or "?" inside a sentence does not end it** (`join_unfinished`,
+  `plain_title_marks`): a title ("क्रश इट! में वे…") or a quoted question
+  ("…सकते हैं?" के बजाय) stays in its sentence. Cut there, a two-word title was
+  generated alone and shouted at twice the body's pitch.
+- **Numbers are spoken in Hindi** (`normalize_hi.py`, Indian grouping: हज़ार,
+  लाख, करोड़): "20 वीं" → बीसवीं, 1984 → उन्नीस सौ चौरासी, 99% → निन्यानबे
+  प्रतिशत, $20K → बीस हज़ार डॉलर. The English rules (Dr. → Doctor) never run.
+- **No Whisper QA.** The gate uses English Whisper (`small.en`); on Hindi it
+  would fail every sentence and re-render each one twice. Listen instead.
+- One sentence per model call (no batching), so expect it to be slower per
+  chapter than Qwen; `PENSPACE_BATCH_SIZE` does not apply.
+- **One Hindi sentence at a time per pod.** VoxCPM2 keeps a single KV cache on
+  the model, so generation is locked: `--concurrency` lanes still overlap CPU
+  work, but Hindi sentences never run in parallel.
+- **GPU memory.** VoxCPM2 is 2B parameters, ~8 GB (model card). A pod that has
+  already loaded Qwen at batch 24 and then gets a Hindi job holds both on one
+  24 GB card. For the first runs, use a pod that only renders Hindi.
+- **Quality is unproven.** The model card's own MiniMax-MLS Hindi table puts
+  VoxCPM2 at 19.7% WER (ElevenLabs 5.8%, MiniMax 7.0%). Listen before queuing
+  the catalogue.
+- The serverless image (`Dockerfile.serverless`) has VoxCPM2 too, for the
+  backend's push path; its weights download on a cold worker's first Hindi job.
+
+A Hindi chapter without the backend, straight to a local file:
+
+```bash
+echo '{"id": "hi-test", "text_file": "hi_ch.txt", "language": "Hindi"}' > hi.jsonl
+python -m penspace.cli render --manifest hi.jsonl --work-dir /work/hi-test --no-qa
+```
+
 ## 6. Cost
 
 Compute for ~500 titles (~167 hours of audio), assuming **10× realtime** —

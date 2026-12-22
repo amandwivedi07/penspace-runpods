@@ -44,6 +44,20 @@ WORKDIR /app
 COPY penspace/requirements.txt /app/penspace/requirements.txt
 RUN pip install --no-cache-dir -r penspace/requirements.txt
 
+# VoxCPM2, the second engine (Hindi). Installed AFTER Qwen's stack and unable
+# to move it: the package itself goes in with --no-deps (its declared deps are
+# a web demo and a training stack — see requirements-voxcpm.txt), and its few
+# runtime imports are installed under constraints pinning the torch,
+# transformers and numpy that qwen-tts just installed. The import check fails
+# the build here rather than on a pod's first Hindi chapter.
+COPY penspace/requirements-voxcpm.txt /app/penspace/requirements-voxcpm.txt
+RUN pip freeze | grep -iE '^(torch|torchaudio|transformers|accelerate|numpy)==' > /tmp/qwen-pins.txt \
+    && cat /tmp/qwen-pins.txt \
+    && pip install --no-cache-dir --no-deps "$(grep -E '^voxcpm==' penspace/requirements-voxcpm.txt)" \
+    && grep -vE '^(#|voxcpm==|$)' penspace/requirements-voxcpm.txt > /tmp/voxcpm-deps.txt \
+    && pip install --no-cache-dir -c /tmp/qwen-pins.txt -r /tmp/voxcpm-deps.txt \
+    && python -c "import qwen_tts, voxcpm; from voxcpm.model.voxcpm2 import VoxCPM2Model; print('qwen_tts + voxcpm import OK')"
+
 # FlashAttention 2 is attempted but NOT required.
 #
 # `resolve_attn` asks for flash_attention_2 on any CUDA device, so a failed
@@ -54,7 +68,8 @@ RUN MAX_JOBS=4 pip install --no-cache-dir -U flash-attn --no-build-isolation || 
     echo "flash-attn build failed — sdpa is pinned below, so this is survivable"
 ENV PENSPACE_ATTN=sdpa
 
-# The Qwen weights are NOT baked in.
+# The Qwen weights are NOT baked in. Nor are VoxCPM2's (openbmb/VoxCPM2,
+# several GB): both land in HF_HOME on the mounted volume on first use.
 #
 # They were once, and it made the image 13.85 GB. A pod pulls the whole image
 # before it runs anything, and at that size pods were slow to become usable.
@@ -99,6 +114,15 @@ COPY julian_ref_clean.mp3 /app/julian_ref_clean.mp3
 # and it differs from julian_ref_clean.mp3's. Switch both together.
 COPY julian_ref_cartesia.mp3 /app/julian_ref_cartesia.mp3
 COPY julian_ref_cartesia.txt /app/julian_ref_cartesia.txt
+
+# The Hindi narrator's reference for VoxCPM2 (the "Amit" voice), picked by ear
+# from nine samples on 10% Happier's introduction, Dec 2026: 32.5 s, 24 kHz
+# mono, timbre only (PENSPACE_VOXCPM_CLONE=reference), so no transcript.
+# NOT in the image: this repo and its image are public and the voice is not
+# ours to publish. It lives on the pod's Network Volume (/workspace), copied there once
+# (DEPLOY_RUNPOD.md §5b). A Hindi job fails with a clear error if it is
+# missing, rather than narrating Hindi in Julian's voice.
+ENV PENSPACE_VOXCPM_REF_AUDIO=/workspace/voices/amit_hindi_ref.wav
 
 # PENSPACE_WORK_DIR points here, and nothing else creates it. Without this the
 # worker dies on its first chapter with "No such file or directory" — which it
