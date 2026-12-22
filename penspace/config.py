@@ -171,6 +171,18 @@ class Config:
     # torch.compile on load: faster per sentence once warm, slow to start and
     # the less-trodden path. Off until a pod benchmark says otherwise.
     voxcpm_optimize: bool = False
+    # What runs the VoxCPM2 weights. "standard" is the voxcpm package, one
+    # sentence at a time; "nano" is Nano-vLLM (voxcpm_nano.py), voxcpm_batch
+    # sentences at once: the same voice, several times the speed. Needs an
+    # NVIDIA GPU with flash_attn installed.
+    voxcpm_runtime: str = "standard"
+    voxcpm_batch: int = 32
+    # Share of the GPU Nano-vLLM may take. Lower it when Qwen shares the pod.
+    voxcpm_gpu_memory: float = 0.8
+    # Processes that measure sentences for the voice checks (measuring.py).
+    # None = 8 with "nano", where measuring one by one would be the slow part,
+    # and none otherwise.
+    voxcpm_measure_workers: Optional[int] = None
     # VoxCPM2 speaks at 48 kHz; everything after synthesis (chunk cache,
     # trimming, speech-rate stretch, loudness, a 64k AAC encode) was built and
     # tuned at Qwen's 24 kHz, and 64 kbit/s spends its bits better at 24 kHz.
@@ -244,6 +256,12 @@ class Config:
         )
 
     @property
+    def measure_workers(self) -> int:
+        if self.voxcpm_measure_workers is not None:
+            return self.voxcpm_measure_workers
+        return 8 if self.voxcpm_runtime == "nano" else 0
+
+    @property
     def voxcpm_reference(self) -> tuple:
         """(audio, text) VoxCPM2 clones from; its own pair if set, else Qwen's."""
         if self.voxcpm_ref_audio:
@@ -314,6 +332,16 @@ class Config:
         c.voxcpm_cfg = _env_float("PENSPACE_VOXCPM_CFG", c.voxcpm_cfg)
         c.voxcpm_optimize = _env_bool("PENSPACE_VOXCPM_OPTIMIZE", c.voxcpm_optimize)
         c.voxcpm_sample_rate = _env_int("PENSPACE_VOXCPM_SAMPLE_RATE", c.voxcpm_sample_rate)
+        c.voxcpm_runtime = _env_str("PENSPACE_VOXCPM_RUNTIME", c.voxcpm_runtime)
+        if c.voxcpm_runtime not in ("standard", "nano"):
+            raise ValueError(f"PENSPACE_VOXCPM_RUNTIME must be standard or nano, got {c.voxcpm_runtime!r}")
+        c.voxcpm_batch = _env_int("PENSPACE_VOXCPM_BATCH", c.voxcpm_batch)
+        if not 1 <= c.voxcpm_batch <= 128:
+            raise ValueError(f"PENSPACE_VOXCPM_BATCH must be 1–128, got {c.voxcpm_batch}")
+        c.voxcpm_gpu_memory = _env_float("PENSPACE_VOXCPM_GPU_MEMORY", c.voxcpm_gpu_memory)
+        if not 0.1 <= c.voxcpm_gpu_memory <= 0.95:
+            raise ValueError(f"PENSPACE_VOXCPM_GPU_MEMORY must be 0.1–0.95, got {c.voxcpm_gpu_memory}")
+        c.voxcpm_measure_workers = _env_int("PENSPACE_VOXCPM_MEASURE_WORKERS", c.voxcpm_measure_workers)
         c.voxcpm_sentence_gap_ms = _env_int("PENSPACE_VOXCPM_SENTENCE_GAP_MS", c.voxcpm_sentence_gap_ms)
         c.voxcpm_paragraph_gap_ms = _env_int("PENSPACE_VOXCPM_PARAGRAPH_GAP_MS", c.voxcpm_paragraph_gap_ms)
         c.voxcpm_clause_gap_ms = _env_int("PENSPACE_VOXCPM_CLAUSE_GAP_MS", c.voxcpm_clause_gap_ms)

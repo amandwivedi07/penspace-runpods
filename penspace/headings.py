@@ -114,13 +114,17 @@ def measure(wav: np.ndarray, sample_rate: int, text: str) -> Optional[Voice]:
                  longest_pause=longest * _HOP_S, pitch=pitch)
 
 
-def body_voice(clips: Sequence[tuple]) -> Optional[Voice]:
+def measure_each(clips: Sequence[tuple]) -> List[Optional[Voice]]:
+    return [measure(*c) for c in clips]
+
+
+def body_voice(clips: Sequence[tuple], measure_all=measure_each) -> Optional[Voice]:
     """The chapter's ordinary voice: medians over (wav, sample_rate, text) of
     its body sentences, sampled evenly through the chapter."""
     if not clips:
         return None
     step = max(1, len(clips) // _BODY_SAMPLE)
-    voices = [v for v in (measure(*c) for c in list(clips)[::step][:_BODY_SAMPLE]) if v]
+    voices = [v for v in measure_all(list(clips)[::step][:_BODY_SAMPLE]) if v]
     if not voices:
         return None
     return typical(voices)
@@ -223,12 +227,12 @@ def tempo_for(take: Voice, body: Voice, max_tempo: float) -> float:
     return round(min(max_tempo, max(1.0 / max_tempo, body.rate / take.rate)), 3)
 
 
-def pick(takes: Sequence[tuple], body: Voice) -> tuple:
+def pick(takes: Sequence[tuple], body: Voice, measure_all=measure_each) -> tuple:
     """(position, Voice) of the best of [(wav, sample_rate, text, truncated)]."""
     best, best_score, best_voice = 0, math.inf, None
-    for i, (wav, sr, text, truncated) in enumerate(takes):
-        voice = measure(wav, sr, text)
-        s = score(voice, body, truncated)
+    voices = measure_all([take[:3] for take in takes])
+    for i, (take, voice) in enumerate(zip(takes, voices)):
+        s = score(voice, body, take[3])
         if s < best_score:
             best, best_score, best_voice = i, s, voice
     return best, best_voice

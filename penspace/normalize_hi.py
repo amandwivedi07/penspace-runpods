@@ -57,6 +57,18 @@ _INITIAL_DOT = re.compile(rf"(?<![\u0900-\u097fA-Za-z])({_LETTER_NAMES})\.(?=[\s
 # Symbols the catalogue uses as words. "*" only ever hides a letter ("श*ट").
 _SYMBOLS = (("×", " गुणा "), ("=", " बराबर "), (">", " ग्रेटर दैन "), ("β", "बीटा"), ("*", ""), ("/", " "))
 
+# English titles written in Hindi letters keep their number as a digit. The rest
+# of the title is spoken in English, so the number is too: "द फोर-आवर बॉडी",
+# not "द चार-आवर बॉडी". Whole title phrases only: a "5" in the text stays पाँच.
+_TITLE_NUMBERS = tuple((re.compile(rf"(?<![\d.,]){pattern}(?![\u0900-\u0963\u0966-\u097f])"), spoken) for pattern, spoken in (
+    (r"4[-\s]आवर(?=\s(?:बॉडी|शेफ|वर्कवीक|वर्क\sवीक))", "फोर-आवर"),
+    (r"5\sएएम(?=\sक्लब)", "फाइव एएम"),
+    (r"5\sलेवल्स(?=\sऑफ)", "फाइव लेवल्स"),
+    (r"15\sकमिटमेंट्स(?=\sऑफ)", "फिफ्टीन कमिटमेंट्स"),
+    (r"\$100\sस्टार्टअप", "हंड्रेड डॉलर स्टार्टअप"),
+    (r"10%\sहैपियर", "टेन परसेंट हैपियर"),
+))
+
 # Sentence enders inside Hindi text: the danda and double danda.
 DANDA = "।"
 
@@ -195,6 +207,8 @@ def _sub_cardinals(text: str) -> str:
 
 def normalize_numbers(text: str) -> str:
     """Order matters: more specific patterns consume their digits first."""
+    for pattern, spoken in _TITLE_NUMBERS:
+        text = pattern.sub(spoken, text)
     text = _sub_currency(text)
     text = _sub_percent(text)
     text = _sub_multipliers(text)
