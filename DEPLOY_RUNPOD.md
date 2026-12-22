@@ -242,6 +242,21 @@ speed, by at most 25% either way (`penspace/headings.py`). It costs about 15 sec
 chapter on a Mac. What was chosen is in the timing
 map under `header_lines`.
 
+**Nano-vLLM: many sentences at once** (`penspace/voxcpm_nano.py`, 22 Dec 2026).
+The same VoxCPM2 weights and voice on a batching engine. One whole Hindi book
+(9 chapters, 32 min of audio) on an RTX 4090: 55 s with 4 chapters at a time,
+against ~20 min for two standard workers.
+
+| Variable | Default | |
+|---|---|---|
+| `PENSPACE_VOXCPM_RUNTIME` | `standard` | `nano` = Nano-vLLM. Needs an NVIDIA GPU and `flash-attn`. Part of the render id, so switching re-renders rather than reusing. |
+| `PENSPACE_VOXCPM_BATCH` | `32` | Sentences generated at once, across all lanes. |
+| `PENSPACE_VOXCPM_GPU_MEMORY` | `0.8` | Share of the GPU it may take. Lower it when Qwen shares the pod. |
+| `PENSPACE_VOXCPM_MEASURE_WORKERS` | 8 with `nano`, else 0 | Processes measuring sentences for the voice checks. |
+
+Run ONE worker with `--concurrency 4`: the lanes share one engine. Switch
+between books, not inside one.
+
 **The Hindi voice lives on the volume, not in the image.** The repo and the
 image are public and the Amit voice is not ours to publish, so copy it onto the
 Network Volume once, before the first Hindi job:

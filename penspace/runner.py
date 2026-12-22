@@ -24,6 +24,7 @@ from . import audio as audio_mod
 from . import headings
 from .chunker import Chunk, chunk_text
 from .config import Config
+from .measuring import Measurer
 from .normalize import normalize
 from .qa import QAGate
 from .storage import S3Storage, render_key
@@ -209,6 +210,7 @@ class Runner:
         # pod that never sees such a job never imports or loads it.
         self._voxcpm = None
         self._voxcpm_lock = threading.Lock()
+        self._measure = Measurer(cfg.measure_workers)
         self.qa = QAGate(cfg) if cfg.qa_enabled else None
 
     def _engine(self, language: str):
@@ -219,9 +221,12 @@ class Runner:
         # own would load VoxCPM2 twice next to Qwen on one GPU.
         with self._voxcpm_lock:
             if self._voxcpm is None:
-                from .voxcpm_synth import VoxCPMSynthesizer
+                if self.cfg.voxcpm_runtime == "nano":
+                    from .voxcpm_nano import NanoVoxCPMSynthesizer as Engine
+                else:
+                    from .voxcpm_synth import VoxCPMSynthesizer as Engine
 
-                self._voxcpm = VoxCPMSynthesizer(self.cfg)
+                self._voxcpm = Engine(self.cfg)
         return self._voxcpm
 
     def _render_settings(self, language: str) -> Dict:
@@ -254,8 +259,8 @@ class Runner:
             "speech_rate": c.speech_rate,
             "target_lufs": c.target_lufs,
             "bitrate": c.bitrate,
-            # VoxCPM2 generates one sentence per call and decodes inside it.
-            "batch_size": 1 if voxcpm else c.batch_size,
+            # VoxCPM2 decodes inside generation, and batches only on Nano-vLLM.
+            "batch_size": (c.voxcpm_batch if c.voxcpm_runtime == "nano" else 1) if voxcpm else c.batch_size,
             "decoder_device": "model" if voxcpm else c.decoder_device,
             # Baked into the image at build time (Dockerfile ARG GIT_SHA).
             "renderer_version": os.environ.get("PENSPACE_RENDERER_VERSION") or "unknown",
@@ -263,6 +268,7 @@ class Runner:
         if voxcpm:
             settings.update({
                 "voxcpm_clone_mode": c.voxcpm_clone_mode,
+                "voxcpm_runtime": c.voxcpm_runtime,
                 "voxcpm_steps": c.voxcpm_steps,
                 "voxcpm_cfg": c.voxcpm_cfg,
                 "heading_takes": c.voxcpm_heading_takes,
@@ -328,7 +334,11 @@ class Runner:
             f"headings=continue{c.voxcpm_heading_takes}x{c.voxcpm_heading_max_tempo}both",
             f"body=continue{c.voxcpm_body_takes}",
             "\x1f".join(ch.text for ch in chunks),
-        ])
+        ]
+            # Only when it is not the standard one, so every chapter already
+            # recorded keeps the id (and S3 key) it has.
+            + ([f"runtime={c.voxcpm_runtime}"] if c.voxcpm_runtime != "standard" else [])
+        )
         return hashlib.sha256(fingerprint.encode()).hexdigest()[:12]
 
     # --- body sentences (VoxCPM2) --------------------------------------------
@@ -357,7 +367,7 @@ class Runner:
         record: Dict[str, dict] = json.loads(path.read_text()) if path.exists() else {}
         header = set(headings.header_indices(chunks))
         text = {ch.index: ch.text for ch in chunks if ch.index not in header}
-        voices = {i: headings.measure(audios[i].wav, audios[i].sample_rate, t) for i, t in text.items()}
+        voices = dict(zip(text, self._measure([(audios[i].wav, audios[i].sample_rate, t) for i, t in text.items()])))
         heard = [v for v in voices.values() if v]
         unusable = [i for i in text if voices[i] is None or audios[i].truncated]
         if len(heard) < 5:
@@ -379,11 +389,14 @@ class Runner:
             near = headings.neighbour(i, good)
             cache = engine.continuation_cache(str(self._chunk_path(out_dir, near)), text[near]) if near is not None else None
             for round_ in range(1, 3):
-                for k in range(1, c.voxcpm_body_takes + 1):
-                    tries += 1
-                    take = next(iter(engine.iter_synthesize(
-                        [text[i]], [i], seed=BODY_SEED_BASE * round_ + k + i + 1000 * before, language=language, prompt_cache=cache)))
-                    voice = headings.measure(take.wav, take.sample_rate, text[i])
+                n = c.voxcpm_body_takes
+                tries += n
+                # One call for the round: an engine that batches makes the
+                # takes together. Each still gets a seed of its own (+0, +1…).
+                takes = list(engine.iter_synthesize(
+                    [text[i]] * n, [i] * n, seed=BODY_SEED_BASE * round_ + 1 + i + 1000 * before,
+                    language=language, prompt_cache=cache))
+                for take, voice in zip(takes, self._measure([(t.wav, t.sample_rate, text[i]) for t in takes])):
                     d = headings.distance(voice, body, take.truncated)
                     if d < best:
                         best, audios[i], voices[i] = d, take, voice
@@ -429,7 +442,7 @@ class Runner:
             body = headings.body_voice([
                 (audios[ch.index].wav, audios[ch.index].sample_rate, ch.text)
                 for ch in chunks if ch.index not in header
-            ])
+            ], self._measure)
             if body is None:
                 log.info("no body sentences to match header lines against; left as generated")
                 return {}
@@ -453,7 +466,7 @@ class Runner:
                         takes[item.index].append(item)
             for i in todo:
                 pos, voice = headings.pick(
-                    [(t.wav, t.sample_rate, by_index[i].text, t.truncated) for t in takes[i]], body
+                    [(t.wav, t.sample_rate, by_index[i].text, t.truncated) for t in takes[i]], body, self._measure
                 )
                 if voice is None and prompt is not None:
                     # Every continuation take unusable: keep the original.

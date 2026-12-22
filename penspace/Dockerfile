@@ -68,6 +68,14 @@ RUN MAX_JOBS=4 pip install --no-cache-dir -U flash-attn --no-build-isolation || 
     echo "flash-attn build failed — sdpa is pinned below, so this is survivable"
 ENV PENSPACE_ATTN=sdpa
 
+# Nano-vLLM: VoxCPM2 with many sentences at once (penspace/voxcpm_nano.py),
+# used when PENSPACE_VOXCPM_RUNTIME=nano. --no-deps: it runs on the torch,
+# transformers and flash-attn already here, and would otherwise pull a
+# torchcodec it never imports for us. xxhash is the one thing missing.
+RUN pip install --no-cache-dir --no-deps nano-vllm-voxcpm==2.0.5 xxhash==4.1.0 \
+    && (python -c "import nanovllm_voxcpm; print('nano-vllm-voxcpm import OK')" \
+        || echo "Nano-vLLM needs flash-attn, which did not build: leave PENSPACE_VOXCPM_RUNTIME=standard")
+
 # The Qwen weights are NOT baked in. Nor are VoxCPM2's (openbmb/VoxCPM2,
 # several GB): both land in HF_HOME on the mounted volume on first use.
 #
