@@ -269,10 +269,17 @@ class Runner:
             })
         return settings
 
-    def _render_id(self, normalized_text: str, language: str) -> str:
-        """Identity of this render: change the text or the voice, get a new id."""
+    def _render_id(self, normalized_text: str, language: str, joined: bool = False) -> str:
+        """Identity of this render: change the text or the voice, get a new id.
+
+        [joined]: the chunker joined a short "!" / "?" piece to the next
+        sentence (Hindi, `join_short_exclaims`). Only then is it part of the
+        id: those chapters' chunks are numbered differently, and the chunk
+        cache is by number, so they need a new id — every other render keeps
+        the one it has.
+        """
         if self.cfg.engine_for(language) == "voxcpm":
-            return self._voxcpm_render_id(normalized_text, language)
+            return self._voxcpm_render_id(normalized_text, language, joined)
         fingerprint = "\x00".join(
             [
                 normalized_text,
@@ -295,10 +302,11 @@ class Runner:
             # Only when it is in use, so every render made at the model's own
             # pace keeps the id (and S3 key) it already has.
             + ([f"rate={self.cfg.speech_rate}"] if self.cfg.speech_rate != 1.0 else [])
+            + (["chunks=join-short-exclaims"] if joined else [])
         )
         return hashlib.sha256(fingerprint.encode()).hexdigest()[:12]
 
-    def _voxcpm_render_id(self, normalized_text: str, language: str) -> str:
+    def _voxcpm_render_id(self, normalized_text: str, language: str, joined: bool = False) -> str:
         """Its own id shape: everything that changes a VoxCPM2 recording, and a
         leading tag so it can never collide with a Qwen render's id."""
         c = self.cfg.paced_for(language)
@@ -317,7 +325,7 @@ class Runner:
             c.bitrate,
             f"rate={c.speech_rate}",
             f"headings=continue{c.voxcpm_heading_takes}x{c.voxcpm_heading_max_tempo}both",
-        ])
+        ] + (["chunks=join-short-exclaims"] if joined else []))
         return hashlib.sha256(fingerprint.encode()).hexdigest()[:12]
 
     # --- header lines (VoxCPM2) ---------------------------------------------
@@ -516,7 +524,7 @@ class Runner:
         if not chunks:
             raise ValueError(f"{job.id}: no text to synthesize after normalization")
 
-        render_id = self._render_id(text, language)
+        render_id = self._render_id(text, language, joined=any(c.joined for c in chunks))
         out_dir = self.work_dir / job.id / render_id
         out_dir.mkdir(parents=True, exist_ok=True)
         audio_path = out_dir / "audio.m4a"

@@ -129,6 +129,45 @@ class TestHindiSentences:
         assert not chunks[-1].is_heading
 
 
+class TestShortExclaims:
+    """A short "!" / "?" piece is read with the sentence after it (22 Dec 2026)."""
+
+    CRUSH = ("उनके पास पहले ये अवसर नहीं थे। क्रश इट! में वे समझाते हैं कि सोशल मीडिया "
+             "का इस्तेमाल किया जा सकता है।")
+
+    def test_a_title_inside_a_sentence_stays_with_it(self):
+        chunks = chunk_text(self.CRUSH, language="Hindi")
+        assert [c.text for c in chunks] == [
+            "उनके पास पहले ये अवसर नहीं थे।",
+            "क्रश इट! में वे समझाते हैं कि सोशल मीडिया का इस्तेमाल किया जा सकता है।",
+        ]
+        assert [c.joined for c in chunks] == [False, True]
+
+    def test_a_short_question_joins_too_and_quotes_after_it_count(self):
+        chunks = chunk_text("‘क्यों?’ यह सवाल बार-बार आता है।", language="Hindi")
+        assert [c.text for c in chunks] == ["‘क्यों?’ यह सवाल बार-बार आता है।"]
+
+    def test_left_alone_title_line_long_sentences_and_paragraph_ends(self):
+        # "!।" ends in a danda: the opening "<book>। <author>…" line is two sentences.
+        opening = chunk_text("क्रश इट!। गैरी वायनेरचुक द्वारा लिखित।", language="Hindi")
+        assert [c.text for c in opening] == ["क्रश इट!।", "गैरी वायनेरचुक द्वारा लिखित।"]
+        long = chunk_text("यह सच में बहुत बड़ी बात है! फिर भी लोग रुकते नहीं।", language="Hindi")
+        assert len(long) == 2 and not any(c.joined for c in long)
+        last = chunk_text("एक वाक्य है। बिल्कुल नहीं!", language="Hindi")
+        assert [c.text for c in last] == ["एक वाक्य है।", "बिल्कुल नहीं!"]
+
+    def test_english_is_unchanged(self):
+        chunks = chunk_text("Crush It! explains the idea. It works.", language="English")
+        assert [c.text for c in chunks] == ["Crush It!", "explains the idea.", "It works."]
+
+    def test_only_a_joined_chapter_gets_a_new_id(self, tmp_path):
+        ref = tmp_path / "v.wav"
+        ref.write_bytes(b"reference")
+        runner = Runner(Config(voice_mode="clone", ref_audio=str(ref), ref_text="x"), tmp_path)
+        assert runner._render_id("पाठ।", "Hindi") == runner._render_id("पाठ।", "Hindi", joined=False)
+        assert runner._render_id("पाठ।", "Hindi") != runner._render_id("पाठ।", "Hindi", joined=True)
+
+
 class TestEngineChoice:
     def test_hindi_goes_to_voxcpm_everything_else_to_qwen(self):
         cfg = Config(voice_mode="clone")

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from .normalize import is_hindi
 
@@ -26,6 +26,10 @@ _BOUNDARY = re.compile(r"([.!?][\"')\]]*)(\s+)")
 _BOUNDARY_HI = re.compile(r"([।॥!?]+[\"')\]”’]*)(\s+)")
 # What ends a sentence, for deciding whether a short paragraph is a heading.
 _TERMINAL = (".", "!", "?", "।", "॥")
+# A piece ending in "!" or "?" (closing quotes allowed), not in a danda.
+_EXCLAIMS = re.compile(r"[!?][\"')\]”’]*$")
+# Pieces this short that end in "!" / "?" are joined to the next sentence.
+SHORT_EXCLAIM_WORDS = 3
 
 
 @dataclass
@@ -37,6 +41,8 @@ class Chunk:
     # line rather than prose. It is followed by a longer pause, because a
     # heading read straight into the body sounds like one run-on sentence.
     is_heading: bool = False
+    # Holds a short "!" / "?" piece joined to the sentence after it.
+    joined: bool = False
 
 
 def split_sentences(paragraph: str, language: Optional[str] = None) -> List[str]:
@@ -54,6 +60,38 @@ def split_sentences(paragraph: str, language: Optional[str] = None) -> List[str]
     if tail:
         sentences.append(tail)
     return sentences
+
+
+def join_short_exclaims(pieces: List[str], max_words: int = SHORT_EXCLAIM_WORDS) -> Tuple[List[str], List[bool]]:
+    """Join a piece of at most [max_words] words that ends in "!" or "?" to
+    the piece after it, in the same paragraph (Hindi, 22 Dec 2026).
+
+    The splitter ends a Hindi sentence at "!" and "?", which is right for
+    prose and wrong for a book title inside one: "…नहीं थे। क्रश इट! में वे
+    समझाते हैं कि…" became "क्रश इट!" on its own, and VoxCPM2, given two
+    words and an exclamation mark with nothing around them, shouted them at
+    twice the body's pitch, with a sentence gap cutting the sentence in two.
+    Joined, the model reads it as the start of the sentence it is. A real
+    short exclamation ("बिल्कुल नहीं! आगे…") loses only the gap after it.
+
+    A piece ending in a danda ("क्रश इट!।", the title line) is a sentence of
+    its own and is left alone, as is a short piece that ends its paragraph.
+    Returns the pieces and, for each, whether it holds a join.
+    """
+    out: List[str] = []
+    joined: List[bool] = []
+    carry = ""
+    for i, piece in enumerate(pieces):
+        text = f"{carry} {piece}" if carry else piece
+        carried = bool(carry)
+        carry = ""
+        is_last = i == len(pieces) - 1
+        if not is_last and len(piece.split()) <= max_words and _EXCLAIMS.search(piece.strip()):
+            carry = text
+            continue
+        out.append(text)
+        joined.append(carried)
+    return out, joined
 
 
 def _greedy_join(parts: List[str], sep: str, max_chars: int) -> List[str]:
@@ -111,6 +149,7 @@ def chunk_text(
     audio. Set it False to go back to packing.
     """
     chunks: List[Chunk] = []
+    hindi = is_hindi(language)
     paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
 
     for paragraph_index, paragraph in enumerate(paragraphs):
@@ -133,6 +172,9 @@ def chunk_text(
                     cur = piece
         if cur:
             pieces.append(cur)
+        joined = [False] * len(pieces)
+        if hindi:
+            pieces, joined = join_short_exclaims(pieces)
 
         for i, piece in enumerate(pieces):
             chunks.append(
@@ -140,6 +182,7 @@ def chunk_text(
                     index=len(chunks),
                     text=piece,
                     ends_paragraph=(i == len(pieces) - 1),
+                    joined=joined[i],
                     # One short piece standing alone as its whole paragraph.
                     # A long paragraph that happens to fit in one chunk is
                     # prose, not a heading, hence the length test as well.
